@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.3 (2026-12-11)
+
+- DOCX: a document saved by LibreOffice as "Office Open XML Text" no longer fails with
+  "WD_PARAGRAPH_ALIGNMENT has no XML mapping for 'start'". Paragraph alignment is read as
+  written, so "start" and "end" are accepted; centred lines are found as before.
+
 ## 0.3.2 (2026-12-11)
 
 - Release: PyPI uploads no longer add sigstore attestations, whose service failed every
