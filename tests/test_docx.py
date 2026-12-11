@@ -510,3 +510,25 @@ def test_a_split_table_repeats_its_labels_and_the_sections_above_not_its_first_s
     ]
     item = next(line for line in lines if line.startswith("9.3.3"))
     assert item.endswith("10 mlrd soʻmdan oshmagan miqdorda")  # the row is whole
+
+
+def test_alignments_python_docx_has_no_name_for_are_read(tmp_path: Path) -> None:
+    """LibreOffice's "Office Open XML Text" writes w:jc="start" (and "end"), which
+    python-docx rejects: such a document reads like the same one aligned "left"."""
+    from docx.oxml import parse_xml
+
+    path = guide(tmp_path)
+    expected = parse(path)
+    document = docx.Document(str(path))
+    w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    document.styles["Normal"].element.get_or_add_pPr().append(
+        parse_xml(f'<w:jc {w} w:val="start"/>')
+    )
+    for number, paragraph in enumerate(document.paragraphs):
+        properties = paragraph._p.get_or_add_pPr()
+        if properties.find(docx.oxml.ns.qn("w:jc")) is None:  # centred lines stay centred
+            value = "end" if number == len(document.paragraphs) - 1 else "start"
+            properties.append(parse_xml(f'<w:jc {w} w:val="{value}"/>'))
+    result = parse(save(document, tmp_path / "libreoffice.docx"))
+    assert result.metadata.title == expected.metadata.title  # the centred title is found
+    assert [(b.type, b.text) for b in result.blocks] == [(b.type, b.text) for b in expected.blocks]

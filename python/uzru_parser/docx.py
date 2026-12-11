@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 from docx import Document as load_docx
-from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 from docx.styles.style import BaseStyle
 from docx.table import Table
@@ -136,10 +135,7 @@ def _resolve_style(paragraph: Paragraph) -> _StyleInfo:
     properties = [s.element.pPr for s in chain if s.element.pPr is not None]
     numbering = next((n for p in properties if (n := _num_pr(p)) is not None), None)
     keep_next = any(p.find(qn("w:keepNext")) is not None for p in properties)
-    alignment = next(
-        (s.paragraph_format.alignment for s in chain if s.paragraph_format.alignment is not None),  # type: ignore[attr-defined]
-        None,
-    )
+    alignment = next((a for s in chain if (a := _alignment(s.element.pPr)) is not None), None)
     return _StyleInfo(
         heading_level=heading_level,
         list_style=any((s.style_id or "").startswith("List") for s in chain),
@@ -147,7 +143,7 @@ def _resolve_style(paragraph: Paragraph) -> _StyleInfo:
         bold=bool(bold),
         numbering=numbering,
         keep_next=keep_next,
-        centred=alignment == WD_ALIGN_PARAGRAPH.CENTER,
+        centred=alignment == "center",
     )
 
 
@@ -289,6 +285,16 @@ def _font_stats(paragraph: Paragraph, style: _StyleInfo) -> tuple[float | None, 
     return (max(sizes) if sizes else None), (bold_chars / chars if chars else 0.0)
 
 
+def _alignment(properties: Any) -> str | None:
+    """The paragraph alignment (``w:jc``) as written: "center", "both", "start", ... Read as
+    text, because python-docx raises on values it has no name for, such as the "start" and
+    "end" that LibreOffice writes."""
+    if properties is None:
+        return None
+    jc = properties.find(qn("w:jc"))
+    return None if jc is None else jc.get(qn("w:val"))
+
+
 def paragraph_text(paragraph: Paragraph) -> str:
     """The paragraph's text as python-docx reads it (its runs and hyperlinks), with raised
     and lowered digits written as Unicode superscripts and subscripts: an inserted article
@@ -353,8 +359,8 @@ def _paragraph_block(
     keep_next = style.keep_next or (
         properties is not None and properties.find(qn("w:keepNext")) is not None
     )
-    alignment = paragraph.paragraph_format.alignment
-    centred = alignment == WD_ALIGN_PARAGRAPH.CENTER if alignment is not None else style.centred
+    alignment = _alignment(paragraph._p.pPr)
+    centred = alignment == "center" if alignment is not None else style.centred
     raw = RawBlock(
         text=text,
         page=page,
