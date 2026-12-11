@@ -66,7 +66,7 @@ def parse_xlsx(path: str | Path, data: bytes | None = None) -> Document:
             names.append(name)
             raw_blocks.append(RawBlock(text=name, page=page, heading_level=1))
             with archive.open(member) as sheet:
-                raw_blocks.extend(_sheet_blocks(_read_sheet(sheet, workbook), page))
+                raw_blocks.extend(_sheet_blocks(_read_sheet(sheet, workbook), page, workbook))
         title = _core_title(archive)
     pages = [Page(number=number) for number in range(1, max(len(names), 1) + 1)]
     stats = CleanStats()
@@ -84,6 +84,7 @@ def parse_xlsx(path: str | Path, data: bytes | None = None) -> Document:
             "sheets": names,
             "hidden_sheets": workbook.hidden,
             "formulas_without_value": workbook.formulas_without_value,
+            "empty_rows_skipped": workbook.empty_rows_skipped,
             **stats.as_dict(),
         },
     )
@@ -117,12 +118,16 @@ class _Workbook:
         self.strings = _shared_strings(archive, names.get("sharedStrings"))
         self.formats = _cell_formats(archive, names.get("styles"))
         self.formulas_without_value = 0
+        self.empty_rows_skipped = 0
 
 
-def _sheet_blocks(cells: _Cells, page: int) -> list[RawBlock]:
+def _sheet_blocks(cells: _Cells, page: int, workbook: _Workbook) -> list[RawBlock]:
     """The sheet's title lines (rows above the table with a single filled cell) as
-    paragraphs, and its cells as one table; empty rows and columns are left out."""
-    rows = sorted(cells.values)
+    paragraphs, and its cells as one table; empty rows and columns are left out, and so are
+    template rows (see :func:`_template_rows`)."""
+    template = _template_rows(cells)
+    workbook.empty_rows_skipped += len(template)
+    rows = sorted(row for row in cells.values if row not in template)
     lines = next((n for n, row in enumerate(rows) if len(cells.values[row]) > 1), len(rows))
     blocks = [
         RawBlock(text=next(iter(cells.values[row].values())), page=page) for row in rows[:lines]
@@ -147,6 +152,25 @@ def _sheet_blocks(cells: _Cells, page: int) -> list[RawBlock]:
             spans.append((row_index[top], index[left], height, width))
     blocks.append(RawBlock(text="", page=page, rows=table, spans=spans or None, cells_exact=True))
     return blocks
+
+
+def _template_rows(cells: _Cells) -> set[int]:
+    """Rows a form keeps for later: their only value is a running number (the number in the
+    row above plus one), the other cells empty or formulas without a value. In a table of
+    one column there is nothing to tell them from data, so none are dropped."""
+    if len({column for row in cells.values.values() for column in row}) < 2:
+        return set()
+    template: set[int] = set()
+    previous: dict[int, int] = {}  # column -> the running number in the row above
+    for row in sorted(cells.values):
+        values = cells.values[row]
+        numbers = {c: int(t) for c, t in values.items() if t.strip().isdigit()}
+        if len(values) == 1 and numbers:
+            column, number = next(iter(numbers.items()))
+            if previous.get(column) == number - 1:
+                template.add(row)
+        previous = numbers
+    return template
 
 
 class _Cells:

@@ -111,6 +111,11 @@ class RawBlock:
     layout_title: bool = False  # the optional layout model sees a title here
 
 
+#: ``RawBlock.heading_source`` of a heading the format itself marks (Markdown "#", setext):
+#: it is a heading at exactly its level, whatever its text looks like.
+MARKUP = "markup"
+
+
 @dataclass
 class OutlineEntry:
     """One PDF bookmark: level, cleaned title and 1-based page."""
@@ -187,6 +192,13 @@ def build_blocks(
             blocks.append(_footnote_block(raw, text))
         elif raw.role == "code":
             blocks.append(_block(BlockType.CODE, text, raw))
+        elif raw.heading_source == MARKUP and raw.heading_level is not None:
+            # A heading the format marks ("## 5. Data"): kept as written, at its level, never
+            # read again as a list item or joined with what is around it.
+            level = min(raw.heading_level, config.MAX_LEVEL)
+            block = _block(BlockType.HEADING, _flatten(text), raw, level)
+            block.extra["heading_source"] = MARKUP
+            blocks.append(block)
         elif heading is not None:
             # A reader without page layout (DOCX) gives each paragraph on its own: two
             # headings in a row are two headings.
@@ -204,6 +216,7 @@ def build_blocks(
                 blocks.append(block)
         elif (
             previous is not None
+            and previous.heading_source != MARKUP
             and _continues_heading(blocks[-1], previous, raw, text)
             and _title_runs_on(blocks[-1].text, previous, raw, text)
         ):
@@ -423,6 +436,8 @@ def _mark_leading_title(blocks: list[Block], outline_levels: bool = False) -> No
             continue
         if block.type is not BlockType.HEADING or block.page > 1:
             break
+        if block.extra.get("heading_source") == MARKUP:
+            break  # a heading the format marks is the outline, the title included
         if numbering_info(block.text) or bare_keyword_rank(block.text) is not None:
             break
         leading.append(block)
