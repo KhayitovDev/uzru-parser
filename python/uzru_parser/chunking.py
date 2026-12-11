@@ -58,6 +58,14 @@ class _Unit:
     #: outermost first: repeated with the header when the table goes on in a new chunk.
     context: list[list[str]] = field(default_factory=list)
     role: str | None = None  # the block's role ("formula", "image", ...)
+    #: The header line repeated when the table goes on in a new chunk, when it is not the
+    #: header rows themselves: the short labels of a long header, "" for none.
+    header_text: str | None = None
+    #: A row too long for one chunk is cut between cells: each part carries the row's key
+    #: cells ("T/r: 2 | Loyiha ID: UIB-002"), repeated in a chunk the row goes on in.
+    row_key: str | None = None
+    row_start: bool = False  # the first part of such a row
+    alone: bool = False  # a long header, indexed as a chunk of its own
 
 
 class Chunker:
@@ -140,8 +148,35 @@ class Chunker:
                 )
             ]
         units: list[_Unit] = []
-        if header:
-            head = "\n".join(row_text(row) for row in header)
+        labels = _column_labels(header)
+        head = "\n".join(row_text(row) for row in header)
+        budget = max(self.max_tokens * HEADER_SHARE, LONG_HEADER_TOKENS)
+        header_text: str | None = None
+        inline = False  # cells written "Label: value", no header line repeated
+        if header and self._count(head) > budget:
+            # A long header (labels explained in brackets) is indexed once, as a chunk of its
+            # own; the rows repeat its short labels, or name them in each cell.
+            short = " | ".join(label for label in labels if label)
+            inline = self._count(short) > budget
+            header_text = "" if inline else short
+            # Pieces leave room for the headings that open their chunk.
+            for part in self._fit_to(head, self.max_tokens * 3 // 4):
+                units.append(
+                    _Unit(
+                        part,
+                        self._count(part),
+                        block.page,
+                        BlockType.TABLE,
+                        "\n",
+                        page_end,
+                        table=index,
+                        rows=header,
+                        header=header,
+                        is_header=True,
+                        alone=True,
+                    )
+                )
+        elif header:
             units.append(
                 _Unit(
                     head,
@@ -156,6 +191,8 @@ class Chunker:
                     is_header=True,
                 )
             )
+        repeated = head if header_text is None else header_text
+        room = self.max_tokens - (self._count(repeated) if repeated else 0)
         sections: list[tuple[int, list[str]]] = []  # section rows above, outermost first
         for group in _row_groups(rows[len(header) :]):
             level = _section_level(group[0]) if len(group) == 1 else None
@@ -164,33 +201,102 @@ class Chunker:
             context = [row for _, row in sections]
             if level is not None:
                 sections.append((level, group[0]))
-            lines = [row_text(row) for row in group]
+            render = (lambda row: _labelled(row, labels, " | ")) if inline else row_text
+            lines = [render(row) for row in group]
             whole = "\n".join(lines)
-            if self._count(whole) <= self.max_tokens:
-                pieces = [(whole, group)]
-            else:  # too large to keep together: row by row, words as a last resort
-                pieces = [
-                    (part, [row] if number == 0 else [])
-                    for row, line in zip(group, lines, strict=True)
-                    for number, part in enumerate(self._fit(line, " "))
-                ]
-            for part, part_rows in pieces:
+            room_here = room - sum(self._count(row_text(row)) for row in context)
+            parts: list[tuple[str, list[list[str]], str | None, bool, str]] = []
+            if self._count(whole) <= room_here or level is not None:
+                parts.append((whole, group, None, False, "\n"))
+            else:  # too large to keep together: row by row, a long row cell by cell
+                for row, line in zip(group, lines, strict=True):
+                    if self._count(line) <= room_here:
+                        parts.append((line, [row], None, False, "\n"))
+                    else:
+                        parts.extend(self._row_parts(row, labels, room_here))
+            for part, part_rows, key, first, joiner in parts:
                 units.append(
                     _Unit(
                         part,
                         self._count(part),
                         block.page,
                         BlockType.TABLE,
-                        "\n",
+                        joiner,
                         page_end,
                         table=index,
                         rows=part_rows,
                         header=header,
                         context=context,
+                        header_text=header_text,
+                        row_key=key,
+                        row_start=first,
                     )
                 )
         units[0].joiner = PARAGRAPH_JOINER
         return units
+
+    def _row_parts(
+        self, row: list[str], labels: list[str], room: int
+    ) -> list[tuple[str, list[list[str]], str | None, bool, str]]:
+        """A row too long for one chunk, cut between cells, each cell named by its column
+        ("Maqsad: ..."); a cell too long by itself is cut between sentences, its later parts
+        marked "(continued) Maqsad: ...". Cells are packed into parts of at most ``room``
+        tokens, and every part carries the row's key cells."""
+        key = _row_key(row, labels)
+        room = max(room - self._count(key) - CONTINUATION_TOKENS, MIN_CELL_ROOM)
+        pieces: list[str] = []  # whole cells, or the parts of a long cell
+        for column, cell in enumerate(row):
+            text = " ".join(cell.split())
+            if not text:
+                continue
+            label = labels[column] if column < len(labels) else ""
+            name = f"{label}: " if label else ""
+            if self._count(name + text) <= room:
+                pieces.append(name + text)
+                continue
+            for number, part in enumerate(
+                self._pack(split_sentences(text) or [text], room - self._count(name) - 3)
+            ):
+                pieces.append(f"{name if number == 0 else f'(continued) {name}'}{part}")
+        parts: list[str] = []
+        for piece in pieces:
+            if parts and self._count(f"{parts[-1]} | {piece}") <= room:
+                parts[-1] = f"{parts[-1]} | {piece}"
+            else:
+                parts.append(piece)
+        return [
+            (part, [row] if number == 0 else [], key, number == 0, "\n")
+            for number, part in enumerate(parts)
+        ]
+
+    def _pack(self, sentences: list[str], room: int) -> list[str]:
+        """Sentences joined into pieces of at most ``room`` tokens (a longer sentence is cut
+        between words)."""
+        pieces: list[str] = []
+        current: list[str] = []
+        for sentence in sentences:
+            for part in self._fit_to(sentence, room):
+                if current and self._count(" ".join([*current, part])) > room:
+                    pieces.append(" ".join(current))
+                    current = []
+                current.append(part)
+        if current:
+            pieces.append(" ".join(current))
+        return pieces
+
+    def _fit_to(self, text: str, room: int) -> list[str]:
+        if self._count(text) <= room:
+            return [text]
+        groups: list[list[str]] = [[]]
+        used = 0
+        for word in text.split():
+            tokens = self._count(word)
+            if groups[-1] and used + tokens > room:
+                groups.append([])
+                used = 0
+            groups[-1].append(word)
+            used += tokens
+        return [" ".join(group) for group in groups]
 
     def split_unit(self, unit: _Unit) -> list[_Unit]:
         """Break a unit into sentences (or lines), and oversized pieces into word groups."""
@@ -248,6 +354,21 @@ CONTENT_TYPES = {
 MAIN_CONTENT_SHARE = 0.7
 #: A header cell has at most this many words; a longer cell is data.
 HEADER_CELL_WORDS = 12
+#: A table's header is repeated in a chunk the table goes on in only while it takes at most
+#: this share of ``max_tokens``; a longer one is indexed once and its short labels repeated.
+HEADER_SHARE = 0.25
+#: ... and a header of up to this many tokens is short whatever ``max_tokens`` is.
+LONG_HEADER_TOKENS = 40
+#: A short column label is cut to about this many characters.
+SHORT_LABEL_CHARS = 40
+#: Room kept for "(continued)" and a row's key line when a long row is cut.
+CONTINUATION_TOKENS = 8
+#: A long row's cells are cut into pieces of at least this many tokens.
+MIN_CELL_ROOM = 40
+#: An explanation in brackets closing a column label: "Masʼul tarkibiy tuzilma (loyihani ...)".
+LABEL_EXPLANATION = re.compile(r"\s*\([^()]*\)\s*$")
+#: A column label naming the row's key: "ID", "Loyiha ID", "№", "T/r", "No".
+KEY_LABEL = re.compile(r"(?:^|[\s/])(?:id|№|t/r|no|n)\.?$", re.IGNORECASE)
 #: The number opening an item row ("9.3.3", "12", "1.", "1)", "a)").
 ITEM_NUMBER = re.compile(r"^(?:\d+(?:\.\d+)*\.?|\d+\)|[^\W\d_]\))$")
 #: The number opening a section title ("9" in "9-boʻlim ...", "9.3" in "9.3 Kapital ...").
@@ -290,6 +411,47 @@ def header_row_count(rows: list[list[str]], spans: list[dict[str, int]]) -> int:
     ):
         return start + 2
     return start + 1
+
+
+def _column_labels(header: list[list[str]]) -> list[str]:
+    """Each column's label, short: its header cells joined, without a closing explanation in
+    brackets, cut to about SHORT_LABEL_CHARS characters."""
+    width = max((len(row) for row in header), default=0)
+    labels: list[str] = []
+    for column in range(width):
+        parts: list[str] = []
+        for row in header:
+            cell = " ".join(row[column].split()) if column < len(row) else ""
+            if cell and cell not in parts:
+                parts.append(cell)
+        label = " ".join(parts)
+        while LABEL_EXPLANATION.search(label) and LABEL_EXPLANATION.sub("", label):
+            label = LABEL_EXPLANATION.sub("", label)
+        if len(label) > SHORT_LABEL_CHARS:
+            cut = label[:SHORT_LABEL_CHARS].rsplit(" ", 1)[0] or label[:SHORT_LABEL_CHARS]
+            label = f"{cut.rstrip(',;:')}…"
+        labels.append(label)
+    return labels
+
+
+def _labelled(row: list[str], labels: list[str], joiner: str) -> str:
+    """A row with each cell named by its column: "T/r: 1 | Loyiha ID: UIB-001"."""
+    cells: list[str] = []
+    for column, cell in enumerate(row):
+        text = " ".join(cell.split())
+        if text:
+            label = labels[column] if column < len(labels) else ""
+            cells.append(f"{label}: {text}" if label else text)
+    return joiner.join(cells)
+
+
+def _row_key(row: list[str], labels: list[str]) -> str:
+    """The cells that name a row: its key columns ("Loyiha ID", "№", "T/r") with the first
+    filled cell, else its first two filled cells."""
+    filled = [column for column, cell in enumerate(row) if cell.strip()]
+    keyed = [c for c in filled if c < len(labels) and KEY_LABEL.search(labels[c])]
+    columns = sorted({*filled[:1], *keyed})[:2] if keyed else filled[:2]
+    return _labelled([row[c] if c in columns else "" for c in range(len(row))], labels, " | ")
 
 
 def _filled(row: list[str]) -> list[str]:
@@ -352,7 +514,9 @@ def _header_like(cells: list[str]) -> bool:
         return False
     if numbered_title(cells[0]):
         return False  # a numbered section or item row ("1-boʻlim. ...", "9.3 Kapital ...")
-    return all(len(cell.split()) <= HEADER_CELL_WORDS and cell[-1] not in ".;" for cell in cells)
+    # A label may explain itself in brackets: "Masʼul tuzilma (loyihani amalga oshirgan ...)".
+    cores = [LABEL_EXPLANATION.sub("", cell) or cell for cell in cells]
+    return all(len(core.split()) <= HEADER_CELL_WORDS and core[-1] not in ".;" for core in cores)
 
 
 def _is_number(text: str) -> bool:
@@ -389,7 +553,15 @@ class _Run:
         # subsection: it stays with it, under the subsection's path, instead of making a
         # chunk of its own.
         intro = bool(self.headings) and level > self.headings[-1][0] and body < MIN_CHUNK_TOKENS
-        if body and (level <= 2 or body >= MIN_CHUNK_TOKENS) and not intro:
+        # The rest of a section cut over chunks (no heading of its own here) never joins the
+        # next section at its level or above, whose path would hide where the rest belongs.
+        rest = (
+            bool(body)
+            and bool(self.headings)
+            and level <= self.headings[-1][0]
+            and not any(u.kind is BlockType.HEADING for u in self.units)
+        )
+        if body and (rest or ((level <= 2 or body >= MIN_CHUNK_TOKENS) and not intro)):
             self.flush()
         while self.headings and self.headings[-1][0] >= level:
             self.headings.pop()
@@ -404,23 +576,46 @@ class _Run:
 
     def add_body(self, unit: _Unit) -> None:
         max_tokens = self.chunker.max_tokens
-        if self._body_tokens() and self._tokens() + unit.tokens > max_tokens:
+        last = self.units[-1] if self.units else None
+        # A long header is a chunk of its own: nothing before it, no rows after it.
+        apart = unit.alone or (last is not None and last.alone and not unit.alone)
+        if self._body_tokens() and (self._tokens() + unit.tokens > max_tokens or apart):
             lead = self._lead_in()
             self.units = self.units[: len(self.units) - len(lead)]
-            self.flush(carry_overlap=True)
+            self.flush(carry_overlap=not apart)
             self.units = lead
-            if unit.table is not None and (unit.header or unit.context) and not unit.is_header:
+            if unit.table is not None and unit.row_key and not unit.row_start:
+                # A long row goes on: the table's title, its sections and the row's key.
+                self.carry = []
+                self.units.append(self._row_context(unit))
+            elif unit.table is not None and (unit.header or unit.context) and not unit.is_header:
                 # The table goes on in this chunk: its column labels and the section rows
                 # above this row come first, no old rows.
                 self.carry = []
-                self.units.append(self._repeated_header(unit))
+                repeated = self._repeated_header(unit)
+                if repeated.text:
+                    self.units.append(repeated)
         if self.carry and self._tokens() + unit.tokens > max_tokens:
             self.carry = []
         unit.path = self._path()
         self.units.append(unit)
 
+    def _row_context(self, unit: _Unit) -> _Unit:
+        path = self._path()
+        lines = [path[-1]] if path else []
+        lines += [row_text(row) for row in unit.context]
+        lines.append(unit.row_key or "")
+        context = self._repeated_header(unit)
+        context.text = "\n".join(line for line in lines if line)
+        context.tokens = self.chunker._count(context.text)
+        return context
+
     def _repeated_header(self, unit: _Unit) -> _Unit:
-        text = "\n".join(row_text(row) for row in [*unit.header, *unit.context])
+        if unit.header_text is not None:
+            lines = [unit.header_text] if unit.header_text else []
+            text = "\n".join([*lines, *(row_text(row) for row in unit.context)])
+        else:
+            text = "\n".join(row_text(row) for row in [*unit.header, *unit.context])
         unit.joiner = "\n"
         return _Unit(
             text,

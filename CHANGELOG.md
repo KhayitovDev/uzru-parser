@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.3.4 (2026-12-11)
+
+Fixes found by Contextly (RAG over Uzbek and Russian documents, `max_tokens=400`,
+`overlap=50`): every chunk now says on its own where it belongs.
+
+- DOCX: a digit raised with `w:position` (how lex.uz and LibreOffice write "11¹"), set on
+  the run or by its character style, is a Unicode superscript, and a lowered one a
+  subscript: "11¹-modda" no longer reads "111-modda", and it is an article heading.
+- Markdown: `#` and setext headings are always headings at their own level, never read
+  again as list items ("## 3. A") or joined with the text or the heading next to them;
+  inline code, links and emphasis are removed from heading text, apostrophes and dashes
+  kept. Heading paths follow the levels ("5. Data it stores > 5.2 synced_pages ...").
+- Tables: a row too long for one chunk is cut between cells, each written
+  "Label: value", a long cell between sentences ("(continued) Label: ..."); every chunk
+  the row goes on in starts with the table's title, its section rows and the row's key
+  ("T/r: 2 | Loyiha ID: UIB-002"). Excel and DOCX tables alike.
+- Tables: a header longer than a quarter of `max_tokens` is indexed once as a chunk of its
+  own, and the rows repeat its short labels (without their "(...)" explanations, cut to
+  about 40 characters), or name each cell when even those are too long. Labels explained
+  in brackets are recognised as a header.
+- XLSX: template rows holding only a running number (other cells empty or formulas
+  without a value) are skipped, counted in `metadata.extra["empty_rows_skipped"]`.
+- Plain text: a line holding only a row number ("9.3.3") starts a row, kept whole with
+  the lines up to the next number (a table copied out of Word).
+- Chunking: the rest of a section cut over chunks no longer joins the next section at its
+  level, so it keeps its own heading path (Markdown laws with `###` articles).
+- PDF and DOCX output is otherwise unchanged.
+
 ## 0.3.3 (2026-12-11)
 
 - DOCX: a document saved by LibreOffice as "Office Open XML Text" no longer fails with

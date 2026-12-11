@@ -25,6 +25,10 @@ INVISIBLE = str.maketrans("", "", "\ufeff\u200b\u200c\u200d\u2060")
 SCRIPT_CHARACTERS = "0123456789+-()="
 SUPERSCRIPTS = str.maketrans(SCRIPT_CHARACTERS, "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁽⁾⁼")
 SUBSCRIPTS = str.maketrans(SCRIPT_CHARACTERS, "₀₁₂₃₄₅₆₇₈₉₊₋₍₎₌")
+#: A run raised or lowered with ``w:position`` is read as a super- or subscript number only
+#: when it holds digits, with "-" or "," between them ("11" + raised "1" is "11¹").
+RAISED_NUMBER = re.compile(r"\d+(?:[-,]\d+)*")
+SIGNED_NUMBER = re.compile(r"[-+]?\d+(?:\.\d+)?")
 BULLET = "• "
 HEADING_STYLE_ID = re.compile(r"Heading(\d)")
 HEADING_STYLE_NAME = re.compile(r"(?:heading|заголовок|sarlavha|сарлавҳа)\s*(\d)", re.IGNORECASE)
@@ -310,35 +314,53 @@ def paragraph_text(paragraph: Paragraph) -> str:
 def _run_text(run: Any, paragraph: Paragraph) -> str:
     text: str = run.text
     core = text.strip()
-    if not core or any(char not in SCRIPT_CHARACTERS for char in core):
+    if not core:
         return text
-    position = _vertical_position(run, paragraph)
-    if position == "superscript":
-        return text.translate(SUPERSCRIPTS)
-    if position == "subscript":
-        return text.translate(SUBSCRIPTS)
+    kind, raised = _vertical_position(run, paragraph)
+    if kind == "vertAlign" and all(char in SCRIPT_CHARACTERS for char in core):
+        if raised > 0:
+            return text.translate(SUPERSCRIPTS)
+        if raised < 0:
+            return text.translate(SUBSCRIPTS)
+    if kind == "position" and raised and RAISED_NUMBER.fullmatch(core):
+        return text.translate(SUPERSCRIPTS if raised > 0 else SUBSCRIPTS)
     return text
 
 
-def _vertical_position(run: Any, paragraph: Paragraph) -> str | None:
-    """ "superscript", "subscript" or "baseline" from the run's own formatting, else from its
-    character style and the styles that one is based on."""
+def _vertical_position(run: Any, paragraph: Paragraph) -> tuple[str | None, int]:
+    """How the run is raised (+1) or lowered (-1), from its own formatting, else from its
+    character style and the styles that one is based on: ("vertAlign", ...) for a run set as
+    superscript or subscript, ("position", ...) for one moved up or down by ``w:position``
+    (how lex.uz and LibreOffice write "11¹"), ``(None, 0)`` for a run on the baseline."""
     properties = run.rPr
     if properties is None:
-        return None
-    if properties.vertAlign is not None:
-        return str(properties.vertAlign.get(qn("w:val")))
-    if properties.rStyle is None:
-        return None
+        return None, 0
+    found = _raised(properties)
+    if found[0] is not None or properties.rStyle is None:
+        return found
     part: Any = paragraph.part  # the document part, which holds the style sheet
     styles = part.styles.element
     style = styles.get_by_id(properties.rStyle.val)
     while style is not None:
-        if style.rPr is not None and style.rPr.vertAlign is not None:
-            return str(style.rPr.vertAlign.get(qn("w:val")))
+        if style.rPr is not None and (found := _raised(style.rPr))[0] is not None:
+            return found
         based_on = style.basedOn.val if style.basedOn is not None else None
         style = styles.get_by_id(based_on) if based_on else None
-    return None
+    return None, 0
+
+
+def _raised(properties: Any) -> tuple[str | None, int]:
+    align = properties.find(qn("w:vertAlign"))
+    if align is not None:
+        value = align.get(qn("w:val"))
+        return "vertAlign", {"superscript": 1, "subscript": -1}.get(value or "", 0)
+    position = properties.find(qn("w:position"))
+    if position is not None:
+        number = SIGNED_NUMBER.match(position.get(qn("w:val")) or "")
+        if number:
+            amount = float(number.group(0))
+            return "position", (amount > 0) - (amount < 0)
+    return None, 0
 
 
 def _paragraph_block(

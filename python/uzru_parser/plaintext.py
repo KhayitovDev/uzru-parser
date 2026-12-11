@@ -28,6 +28,9 @@ ITEM_KINDS = ("decimal", "ordered", "bullet")
 #: A delimiter row of a pipe table ("---|:---:|").
 DELIMITER_ROW = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
+#: A line that is only a row number ("9.3.3"): a table copied out of Word into text puts
+#: each cell on a line of its own, so the lines up to the next such number are one row.
+ROW_NUMBER = re.compile(r"\d+(?:\.\d+)+\.?")
 
 
 def decode_text(data: bytes, name: str) -> tuple[str, str]:
@@ -138,6 +141,8 @@ def _capitals(text: str) -> bool:
 
 
 def _item_line(text: str) -> bool:
+    if ROW_NUMBER.fullmatch(text):
+        return True  # a table row's number on a line of its own: its cells follow
     numbering = numbering_info(text)
     return numbering is not None and numbering[0] in ITEM_KINDS
 

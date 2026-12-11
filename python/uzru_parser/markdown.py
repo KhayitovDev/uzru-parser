@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 from .models import Document
 from .plaintext import DELIMITER_ROW, decode_text, text_document
-from .structure import RawBlock
+from .structure import MARKUP, RawBlock
 
 ATX = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$")
 SETEXT = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
@@ -172,7 +172,9 @@ class _Reader:
 
     def _heading(self, text: str, level: int) -> None:
         if text:
-            self.blocks.append(RawBlock(text=text, page=1, heading_level=level))
+            self.blocks.append(
+                RawBlock(text=text, page=1, heading_level=level, heading_source=MARKUP)
+            )
 
     def _fenced(self, lines: list[str], index: int, fence: re.Match[str]) -> int:
         self._flush()
