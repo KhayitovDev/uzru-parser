@@ -121,6 +121,13 @@ def numbering_info(line: str) -> tuple[str, int] | None:
     return _core.numbering_info(line)
 
 
+def numbered_title(text: str) -> bool:
+    """A numbered section label opens the text ("1-boʻlim. Banklar ...", "9.3 Kapital ...",
+    "1.1. bandga"): it starts a row or block of its own, however its first letter is written."""
+    numbering = numbering_info(" ".join(text.split()))
+    return numbering is not None and numbering[0] in ("keyword", "decimal")
+
+
 def split_sentences(text: str) -> list[str]:
     return _core.split_sentences(text)
 

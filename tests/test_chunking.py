@@ -370,6 +370,28 @@ LONG_CELL = (
 PESTICIDES = [["T/r", "Nomlanishi", "Konsentratsiya (mg/kg)"]] + [
     [f"{i}.", f"Pestitsid nomi {i} (Pesticide {i})", f"{i},15"] for i in range(1, 90)
 ]
+SECTION_ONE = "1-boʻlim. Banklar tomonidan prudensial normativlar buzilishi"
+#: Each fine goes on in a second row: its number cell is merged down (read as empty) or
+#: repeated in it, as a PDF repeats a merged cell.
+FINES = [["T/r", "Qoidabuzarlik turi", "Jarima miqdori"]] + [
+    row
+    for i in range(1, 31)
+    for row in (
+        [f"{i}.", f"Qoidabuzarlik {i}: hisobot oʻz vaqtida taqdim etilmaganda", f"{i} BHM"],
+        ["" if i % 2 else f"{i}.", "xuddi shu qoidabuzarlik takroran sodir etilsa", f"{2 * i} BHM"],
+    )
+]
+
+
+def test_an_item_row_is_never_split_from_the_rows_that_go_on_with_it() -> None:
+    chunks = Chunker(max_tokens=120, overlap=20).chunk(make_doc(table(FINES)))
+    assert len(chunks) > 3
+    for c in chunks:
+        lines = c.text.split("\n")
+        assert lines[0] == "T/r | Qoidabuzarlik turi | Jarima miqdori"
+        for previous, line in zip(lines, lines[1:], strict=False):
+            if "takroran" in line:
+                assert "Qoidabuzarlik" in previous and "hisobot" in previous
 
 
 def test_a_long_table_repeats_its_header_and_never_repeats_rows() -> None:
@@ -412,6 +434,36 @@ def test_overlap_after_a_table_does_not_repeat_its_rows() -> None:
         ([["“", "", ""], ["33.", "Undirilishi", "2026-yil"], ["", "", "”."]], [], 0),
         # long sentences are data
         ([[LONG_CELL, "x"], ["a", "b"]], [], 0),
+        # a section title written across under two-level labels is the first data row
+        (
+            [
+                ["T/r", "Qoidabuzarlik turi", "Jarima miqdori", ""],
+                [SECTION_ONE] * 4,
+                ["1.1", "Kapital yetarliligi", "10 baravar", "20 baravar"],
+            ],
+            [{"row": 0, "col": 2, "rows": 1, "cols": 2}],
+            1,
+        ),
+        # so is one written without a number, a sentence rather than a label
+        (
+            [
+                ["T/r", "Qoidabuzarlik turi", "Jarima miqdori", ""],
+                [SECTION_ONE.split(". ")[1]] * 4,
+                ["1.1", "Kapital yetarliligi", "10 baravar", "20 baravar"],
+            ],
+            [{"row": 0, "col": 2, "rows": 1, "cols": 2}],
+            1,
+        ),
+        # a table that opens with a numbered section has no header row
+        (
+            [
+                [SECTION_ONE, "", ""],
+                ["Kapital yetarliligi", "12 foiz", "10 baravar"],
+                ["Likvidlik", "30 foiz", "5 baravar"],
+            ],
+            [],
+            0,
+        ),
     ],
 )
 def test_header_rows(rows: list[list[str]], spans: list[dict[str, int]], expected: int) -> None:

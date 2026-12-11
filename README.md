@@ -158,6 +158,9 @@ for chunk in chunks:
 | Format | Reader | Notes |
 |---|---|---|
 | DOCX | python-docx | Word styles, outline levels, bold subheadings, Word list numbering, tables |
+| XLSX | built in | Each visible sheet a heading and a table; formula values, dates, merged cells |
+| Markdown (`.md`, `.markdown`) | built in | Headings, lists, pipe tables, code, quotes, front matter title |
+| TXT | built in | UTF-8/UTF-16/cp1251; chapter and article lines as headings, numbered lines as lists |
 | PDF | PyMuPDF (`pdf` extra) | Text-based PDFs; structure tags when present; headings, lists, ruled and unruled tables, footnotes, contents pages |
 
 ## Limitations

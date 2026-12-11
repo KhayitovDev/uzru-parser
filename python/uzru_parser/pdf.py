@@ -112,17 +112,21 @@ class _TaggedRead:
 
 
 def parse_pdf(
-    path: str | Path, detect_tables: bool = True, layout_model: bool | str | Path = False
+    path: str | Path,
+    detect_tables: bool = True,
+    layout_model: bool | str | Path = False,
+    data: bytes | None = None,
 ) -> Document:
     """Parse a PDF. ``layout_model`` (off by default) lets the optional layout model correct
     the pages the rules are unsure about: ``True`` uses ``UZRU_LAYOUT_MODEL`` or the shipped
-    model file, a path names the ONNX file."""
+    model file, a path names the ONNX file. With ``data`` the PDF is read from those bytes
+    and ``path`` only names it."""
     path = Path(path)
     stats = CleanStats()
     pages: list[Page] = []
     contents: list[_PageContent] = []
 
-    with _PYMUPDF_LOCK, _open(path) as pdf:
+    with _PYMUPDF_LOCK, _open(path, data) as pdf:
         meta = pdf.metadata or {}
         outline = [
             OutlineEntry(level=entry[0], title=clean(entry[1]), page=entry[2])
@@ -173,7 +177,7 @@ def parse_pdf(
     model_extra: dict[str, Any] = {}
     model = layout_models.model_path(layout_model)
     if model is not None:
-        hints, model_extra = _model_hints(path, model, pages, contents, layout, detect_tables)
+        hints, model_extra = _model_hints(path, model, pages, contents, layout, detect_tables, data)
         if hints:
             raw_blocks, removed, profile = rules.run(hints)
             for number in hints:
@@ -300,6 +304,7 @@ def _model_hints(
     contents: list[_PageContent],
     layout: LayoutStats,
     detect_tables: bool,
+    data: bytes | None = None,
 ) -> tuple[dict[int, layout_models.Hints], dict[str, Any]]:
     """Run the layout model on the low-confidence pages that have text; tables inside its
     table regions are looked for on the page itself."""
@@ -316,7 +321,7 @@ def _model_hints(
     if session is None:
         return {}, {"layout_model": {"status": status, "pages": []}}
     hints: dict[int, layout_models.Hints] = {}
-    with _PYMUPDF_LOCK, _open(path) as pdf:
+    with _PYMUPDF_LOCK, _open(path, data) as pdf:
         for page in low:
             content = contents[page.number - 1]
             pdf_page = pdf.load_page(page.number - 1)
@@ -551,12 +556,15 @@ def _read_tagged_page(
     return content, lines
 
 
-def _open(path: Path) -> pymupdf.Document:
-    """Open a PDF, turning PyMuPDF's errors into clear ones."""
+def _open(path: Path, data: bytes | None = None) -> pymupdf.Document:
+    """Open a PDF (from ``data`` when given), turning PyMuPDF's errors into clear ones."""
     from .parser import DocumentError
 
     try:
-        pdf = pymupdf.open(path)  # type: ignore[no-untyped-call]
+        if data is not None:
+            pdf = pymupdf.open(stream=data, filetype="pdf")  # type: ignore[no-untyped-call]
+        else:
+            pdf = pymupdf.open(path)  # type: ignore[no-untyped-call]
     except (pymupdf.FileDataError, pymupdf.EmptyFileError, RuntimeError) as error:
         raise DocumentError(f"{path.name} is not a valid PDF file") from error
     if pdf.needs_pass:
