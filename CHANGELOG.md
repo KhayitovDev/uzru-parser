@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 (2026-12-11)
+
+- Release builds: the macOS Apple Silicon wheel is built on GitHub's current macOS runner
+  (`macos-latest`); the `macos-14` runner it used was retired, which stopped the 0.3.0
+  release before it reached PyPI. The package is the same as 0.3.0 (below).
+
 ## 0.3.0 (2026-12-11)
 
 - One entry point for every format: `Parser.parse` reads `.xlsx`, `.md`, `.markdown` and
