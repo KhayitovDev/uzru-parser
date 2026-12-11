@@ -88,7 +88,11 @@ jobs:
           python -m venv full
           if [ -d full/Scripts ]; then BIN=full/Scripts; else BIN=full/bin; fi
           WHEEL=$(ls dist/*.whl)
-          "$BIN/python" -m pip install "${WHEEL}[pdf]" pytest
+          # PyMuPDF 2.x ships no Intel macOS wheel, and building it from source takes half
+          # an hour: test that runner with the last release that has one.
+          PIN=""
+          if [ "${{ matrix.name }}" = "macos-x86_64" ]; then PIN="pymupdf<2"; fi
+          "$BIN/python" -m pip install "${WHEEL}[pdf]" pytest ${PIN:+"$PIN"}
           "$BIN/python" -m pytest tests
 
   test-musllinux:
@@ -156,3 +160,7 @@ jobs:
           path: dist
           merge-multiple: true
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # No sigstore attestations: its transparency log (rekor.sigstore.dev) failed every
+          # upload of 0.3.1 with "500 Internal Server Error" and blocked the release.
+          attestations: false
