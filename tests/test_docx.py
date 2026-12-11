@@ -2,7 +2,8 @@ from pathlib import Path
 
 import docx
 import pytest
-from uzru_parser import BlockType, Parser, chunk, parse
+from docx.text.paragraph import Paragraph
+from uzru_parser import BlockType, Chunker, Parser, chunk, parse
 
 
 @pytest.fixture
@@ -251,7 +252,7 @@ def test_corrupt_or_empty_docx_gives_a_clear_error(tmp_path: Path) -> None:
     with pytest.raises(DocumentError, match="empty"):
         parse(empty)
     with pytest.raises(DocumentError, match="Unsupported"):
-        parse(tmp_path / "notes.txt")
+        parse(tmp_path / "notes.rtf")
 
 
 def centred(document: docx.document.Document, text: str, bold: bool = False) -> None:
@@ -396,3 +397,116 @@ def test_text_in_text_boxes_is_read_once(tmp_path: Path) -> None:
     document.paragraphs[0]._p.append(run)
     read = " ".join(b.text for b in parse(save(document, tmp_path / "boxes.docx")).blocks)
     assert read.count("Two-in-one solution for every desk") == 1
+
+
+ARTICLE_TEXT = "Qoidani buzgan shaxs qonunda belgilangan tartibda javobgar boʻladi."
+
+
+def inserted_article(paragraph: Paragraph) -> None:
+    """ "11" + a raised "1" + "-modda. Javobgarlik": article 11¹, inserted after article 11."""
+    paragraph.add_run("11")
+    paragraph.add_run("1").font.superscript = True
+    paragraph.add_run("-modda. Javobgarlik")
+
+
+def test_a_raised_article_number_is_a_superscript_not_another_article(tmp_path: Path) -> None:
+    document = docx.Document()
+    inserted_article(document.add_paragraph())
+    document.add_paragraph(ARTICLE_TEXT)
+    blocks = parse(save(document, tmp_path / "paragraph.docx")).blocks
+    assert blocks[0].text == "11¹-modda. Javobgarlik"  # not "111-modda", article 111
+
+    document = docx.Document()
+    document.add_heading("2-bob. Javobgarlik", level=1)
+    inserted_article(document.add_heading(level=2))
+    document.add_paragraph(ARTICLE_TEXT)
+    result = parse(save(document, tmp_path / "heading.docx"))
+    headings = [b.text for b in result.blocks if b.type is BlockType.HEADING]
+    assert headings == ["2-bob. Javobgarlik", "11¹-modda. Javobgarlik"]
+    assert chunk(result)[-1].heading_path == headings
+
+
+def test_raised_and_lowered_digits_in_styles_tables_and_text_boxes(tmp_path: Path) -> None:
+    from docx.enum.style import WD_STYLE_TYPE
+    from docx.oxml import parse_xml
+
+    document = docx.Document()
+    document.styles.add_style("Daraja", WD_STYLE_TYPE.CHARACTER).font.superscript = True
+    paragraph = document.add_paragraph("Suv H")
+    paragraph.add_run("2").font.subscript = True
+    paragraph.add_run("O, maydoni 10 m")
+    paragraph.add_run("2", style="Daraja")  # raised by its character style
+    paragraph.add_run(", izoh")
+    paragraph.add_run("*").font.superscript = True  # a mark, not a number: kept as it is
+    paragraph.add_run(" va ")
+    paragraph.add_run("bis").font.superscript = True  # a word: kept as it is
+    inserted_article(document.add_table(rows=1, cols=2).cell(0, 0).paragraphs[0])
+    w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    raised = '<w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:t>2</w:t></w:r>'
+    text = f"<w:p><w:r><w:t>11</w:t></w:r>{raised}<w:r><w:t>-modda. Muddatlar</w:t></w:r></w:p>"
+    box = parse_xml(f"<w:r {w}><w:pict><w:txbxContent>{text}</w:txbxContent></w:pict></w:r>")
+    document.add_paragraph("Ilova")._p.append(box)
+    blocks = parse(save(document, tmp_path / "scripts.docx")).blocks
+    read = "\n".join(b.text for b in blocks)
+    assert "Suv H₂O, maydoni 10 m², izoh* va bis" in read
+    assert "11²-modda. Muddatlar" in read
+    table = next(b for b in blocks if b.type is BlockType.TABLE)
+    assert table.extra["rows"][0][0] == "11¹-modda. Javobgarlik"
+
+
+BREACH = (
+    "bank tomonidan belgilangan prudensial normativning talablariga rioya qilinmaganligi va bu "
+    "haqda Markaziy bankka oʻz vaqtida axborot taqdim etilmaganligi holatlari aniqlanganda"
+)
+
+
+def fines_table(document: docx.document.Document) -> None:
+    """An appendix of fines: column labels, then section titles written across the table
+    ("1-boʻlim. ...", "9.3 ...") and the numbered items under them."""
+    table = document.add_table(rows=0, cols=3)
+
+    def row(*texts: str) -> None:
+        for cell, text in zip(table.add_row().cells, texts, strict=True):
+            cell.text = text
+
+    def section(title: str) -> None:
+        cells = table.add_row().cells
+        cells[0].merge(cells[2]).text = title
+
+    row("T/r", "Qoidabuzarlik turi", "jarima miqdori")
+    section("1-boʻlim. Banklar tomonidan prudensial normativlar buzilishi")
+    for i in range(1, 9):
+        row(f"1.{i}", f"Kapital yetarliligi normativi {i}: {BREACH}", f"BHMning {10 * i} baravari")
+    section("9-boʻlim. Valyuta qonunchiligi talablarini buzish")
+    section("9.1 Joriy xalqaro operatsiyalar")
+    row("9.1.1", f"Eksport tushumini oʻz vaqtida qaytarmaslik: {BREACH}", "summaning 1 foizi")
+    section("9.3 Kapital harakati bilan bogʻliq operatsiyalar")
+    row("9.3.1", f"Chet el investitsiyasini roʻyxatdan oʻtkazmaslik: {BREACH}", "summaning 2 foizi")
+    row("9.3.2", f"Xorijiy kreditni hisobga qoʻymaslik: {BREACH} {BREACH} {BREACH}", "3 foiz")
+    row(
+        "9.3.3",
+        "Kapital harakati bilan bogʻliq valyuta operatsiyalarini roʻyxatdan oʻtkazmasdan bajarish",
+        "operatsiya summasining 10 foizi, lekin 10 mlrd soʻmdan oshmagan miqdorda",
+    )
+
+
+def test_a_split_table_repeats_its_labels_and_the_sections_above_not_its_first_section(
+    tmp_path: Path,
+) -> None:
+    document = docx.Document()
+    document.add_heading("1-ilova. Jarimalar miqdori", level=1)
+    fines_table(document)
+    result = parse(save(document, tmp_path / "fines.docx"))
+    table = next(b for b in result.blocks if b.type is BlockType.TABLE)
+    assert table.extra["rows"][0] == ["T/r", "Qoidabuzarlik turi", "jarima miqdori"]
+    chunks = Chunker(max_tokens=400).chunk(result)
+    text = next(c.text for c in chunks if "9.3.3" in c.text)
+    assert "1-boʻlim" not in text
+    lines = text.split("\n")
+    assert lines[:3] == [
+        "T/r | Qoidabuzarlik turi | jarima miqdori",
+        "9-boʻlim. Valyuta qonunchiligi talablarini buzish",
+        "9.3 Kapital harakati bilan bogʻliq operatsiyalar",
+    ]
+    item = next(line for line in lines if line.startswith("9.3.3"))
+    assert item.endswith("10 mlrd soʻmdan oshmagan miqdorda")  # the row is whole

@@ -438,6 +438,9 @@ MIN_MULTI_CELL_ROWS = 0.3
 RUNNING_TEXT_ROWS = 0.5
 #: Rows at the top that can be one header split over several lines.
 HEADER_ROWS = 3
+#: A text written across a table under its column labels belongs to the header only when it
+#: is this short (a unit such as "(mlrd soʻm)"); a longer one is a section title.
+TABLE_CAPTION_WORDS = 3
 #: Only pages with this many horizontal and this many vertical table rules are searched for
 #: ruled tables (find_tables is slow): stroked paths, or filled bars at most RULE_THICKNESS
 #: points thick. Wider filled boxes are backgrounds (browsers draw one behind each

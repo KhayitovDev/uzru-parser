@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.3.0 (2026-12-11)
+
+- One entry point for every format: `Parser.parse` reads `.xlsx`, `.md`, `.markdown` and
+  `.txt` besides `.pdf` and `.docx` (suffixes in any letter case), and the new
+  `Parser.parse_bytes(data, kind, name=None)` reads a file's content without a temporary
+  file (with the file's path as `name` it gives the same document as `parse`). They give
+  the same block model as DOCX, so they are chunked like DOCX: heading paths, lists, tables
+  cut between rows with their column labels repeated. PDF and DOCX results are unchanged.
+- XLSX (no new dependency): every visible sheet is a heading (its page number is the
+  sheet's) and a table; title lines above the table are paragraphs; hidden sheets are left
+  out; formulas give the value Excel stored, never the formula; dates read dd.mm.yyyy,
+  percentages and decimals as formatted; merged cells are read once and recorded as spans;
+  empty rows and columns are dropped; sheets are streamed, so large workbooks stay within
+  memory. `metadata.extra` lists `sheets`, `hidden_sheets` and `formulas_without_value`.
+- Markdown: ATX and setext headings, paragraphs (wrapped lines joined), nested lists with
+  their labels, GFM pipe tables (first row the header), fenced and indented code kept
+  verbatim as `code` blocks, block quotes, front matter (its title is the document title),
+  horizontal rules; inline markup, links, images and HTML tags are removed, their words
+  kept.
+- Plain text: UTF-8 (with or without a byte-order mark), UTF-16 (with its mark), cp1251,
+  else latin-1; paragraphs at blank lines, wrapped lines joined; chapter and article lines
+  ("1-bob", "11¹-modda.", "Статья 5.") and lines in capitals are headings, numbered lines
+  ("1.", "a)", "9.3.3.") list items, runs of "|"- or tab-separated lines tables.
+- Markdown and plain text keep the text as written: apostrophes (oʻ, o', o’) and
+  superscripts are not rewritten. Empty, blank or binary files raise `DocumentError`; an
+  unknown suffix raises one that lists the supported types.
+- DOCX: raised and lowered digits keep their place. An inserted article written "11" with a
+  raised "1" reads "11¹-modda", not "111-modda" (article 111), so a search for "11¹" finds
+  it, and "H₂O" keeps its subscript. Digits and + - ( ) = in a raised or lowered run, set on
+  the run or by its character style, are written as Unicode superscripts or subscripts in
+  paragraphs, headings, tables and text boxes; other raised text (a footnote mark "*") is
+  kept as it is.
+- Tables with section rows: a numbered section title written across the table ("1-boʻlim.
+  ...", "9.3 ...") or a sentence is no longer taken for a header row. A table split over
+  several chunks repeats only its column labels and the section rows above the chunk's
+  first row ("9-boʻlim. ...", "9.3 ..."), also listed as `context` in the chunk's `tables`
+  metadata, so the chunks of different sections no longer open with the same text. An
+  item row ("9.3.3") stays in one chunk with the rows that go on with it.
+
 ## 0.2.1 (2026-10-05)
 
 - PDF tables printed by browsers: a cell whose text wraps over several lines is one row again.

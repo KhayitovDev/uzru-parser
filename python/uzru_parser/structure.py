@@ -27,6 +27,7 @@ from .text import (
     is_known_word,
     is_label,
     names_appendix,
+    numbered_title,
     numbering_info,
 )
 
@@ -100,6 +101,13 @@ class RawBlock:
     italic: float = 0.0  # share of characters set in an italic face
     #: Merged table cells: (row, column, rows spanned, columns spanned) in ``rows``.
     spans: list[tuple[int, int, int, int]] | None = None
+    #: The table's header rows when the format states them (a Markdown table's first row).
+    header_rows: int | None = None
+    #: A list item's nesting depth when the format states it (0 = top level).
+    list_level: int = 0
+    #: Every table cell holds its own text, a merged cell once (XLSX, Markdown): equal
+    #: neighbouring cells are real values, not one merged cell read again per column.
+    cells_exact: bool = False
     layout_title: bool = False  # the optional layout model sees a title here
 
 
@@ -136,6 +144,7 @@ def build_blocks(
     text_is_clean: bool = False,
     page_layout: bool = True,
     profile: StyleProfile | None = None,
+    keep_text: bool = False,
 ) -> list[Block]:
     """Classify raw blocks into headings, lists, tables, footnotes and paragraphs.
 
@@ -143,7 +152,10 @@ def build_blocks(
     table cells are always cleaned here. Without ``page_layout`` (DOCX) a sentence broken
     over two paragraphs is joined again, not only one broken by a page break. With a style
     ``profile`` (PDF) a heading needs a heading style and a second signal, and unnumbered
-    heading styles rank below the numbered ones that are more prominent.
+    heading styles rank below the numbered ones that are more prominent. With ``keep_text``
+    (Markdown, plain text) the reader's text is kept as written, table cells too: no
+    apostrophe or hyphenation repair. A raw block with ``role="code"`` is a code block, kept
+    verbatim.
     """
     repair = Hyphenator(sorted(compounds)).repair
     titles = _TitleIndex(outline or [], raw_blocks)
@@ -154,7 +166,7 @@ def build_blocks(
         if stats is not None:
             stats.layout_artifacts_removed += len(artifacts)
     body_size = body_font_size(raws) or 0.0
-    prepared = [(raw, _clean(raw, repair, stats, text_is_clean)) for raw in raws]
+    prepared = [(raw, _clean(raw, repair, stats, text_is_clean, keep_text)) for raw in raws]
     headings = _decide_headings(prepared, body_size, titles, _quoted(prepared), profile)
     _assign_levels(headings, prepared, profile)
 
@@ -166,13 +178,15 @@ def build_blocks(
         if not text:
             continue
         if raw.rows is not None:
-            table = _table_block(raw, raw.rows, repair, stats)
+            table = _table_block(raw, raw.rows, repair, stats, keep_text)
             grids[id(table)] = _Grid(
                 max((len(row) for row in raw.rows), default=0), table.extra.pop("_columns")
             )
             blocks.append(table)
         elif raw.footnote:
             blocks.append(_footnote_block(raw, text))
+        elif raw.role == "code":
+            blocks.append(_block(BlockType.CODE, text, raw))
         elif heading is not None:
             # A reader without page layout (DOCX) gives each paragraph on its own: two
             # headings in a row are two headings.
@@ -196,6 +210,8 @@ def build_blocks(
             blocks[-1].text = f"{blocks[-1].text} {_flatten(text)}"
             blocks[-1].language = detect_language(blocks[-1].text)
         elif items := _list_items(text, raw.list_item):
+            if raw.list_level:
+                items = [f"{'  ' * raw.list_level}{item}" for item in items]
             if _append_list(blocks, items, raw):
                 extended.append(blocks[-1])
         else:
@@ -274,10 +290,12 @@ def body_font_size(raw_blocks: list[RawBlock]) -> float | None:
     return weights.most_common(1)[0][0] if weights else None
 
 
-def _clean(raw: RawBlock, repair: Repair, stats: CleanStats | None, done: bool = False) -> str:
+def _clean(
+    raw: RawBlock, repair: Repair, stats: CleanStats | None, done: bool = False, keep: bool = False
+) -> str:
     if raw.rows is not None:
-        return _rows_text(_clean_rows(raw.rows, repair, stats))
-    return raw.text if done else clean(repair(raw.text), stats)
+        return _rows_text(_clean_table(raw.rows, repair, stats, keep)[0])
+    return raw.text if done or keep else clean(repair(raw.text), stats)
 
 
 def _flatten(text: str) -> str:
@@ -304,12 +322,25 @@ def _clean_rows(
 
 
 def _clean_table(
-    rows: list[list[str]], repair: Repair, stats: CleanStats | None = None
+    rows: list[list[str]],
+    repair: Repair,
+    stats: CleanStats | None = None,
+    keep: bool = False,
+    header_given: bool = False,
+    exact: bool = False,
 ) -> tuple[list[list[str]], list[int], list[int]]:
-    """:func:`_clean_rows`, plus the index in ``rows`` of every kept row and column."""
-    cleaned = [[_flatten(clean(repair(cell or ""), stats)) for cell in row] for row in rows]
-    merged, row_ids = _merge_header_rows_ids(cleaned)
-    cleaned = _blank_repeated_header_cells(merged)
+    """:func:`_clean_rows`, plus the index in ``rows`` of every kept row and column. With
+    ``keep`` the cells' text is kept as written (only its spaces are tidied); with
+    ``header_given`` the header rows are the reader's and are not joined."""
+    if keep:
+        cleaned = [[_flatten(cell or "") for cell in row] for row in rows]
+    else:
+        cleaned = [[_flatten(clean(repair(cell or ""), stats)) for cell in row] for row in rows]
+    if header_given:
+        merged, row_ids = cleaned, list(range(len(cleaned)))
+    else:
+        merged, row_ids = _merge_header_rows_ids(cleaned)
+    cleaned = merged if exact else _blank_repeated_header_cells(merged)
     kept = [i for i, row in enumerate(cleaned) if any(row)]
     cleaned = [cleaned[i] for i in kept]
     row_ids = [row_ids[i] for i in kept]
@@ -331,7 +362,8 @@ def _merge_header_rows(rows: list[list[str]]) -> list[list[str]]:
     """Join header rows that are one header written over several lines ("Ish" / "bosqichlari").
 
     The continuation row has fewer filled cells than the row above, all starting lowercase;
-    an ordinary data row fills its cells.
+    an ordinary data row fills its cells, and a numbered section row ("1-boʻlim. Banklar
+    ...", whose first letter is lowercase) starts the data.
     """
     return _merge_header_rows_ids(rows)[0]
 
@@ -348,7 +380,13 @@ def _merge_header_rows_ids(rows: list[list[str]]) -> tuple[list[list[str]], list
         continues = (
             bool(filled)
             and fewer
-            and all(_starts_lowercase(lower[c]) and c < len(upper) and upper[c] for c in filled)
+            and all(
+                _starts_lowercase(lower[c])
+                and not numbered_title(lower[c])
+                and c < len(upper)
+                and upper[c]
+                for c in filled
+            )
         )
         if not continues:
             index += 1
@@ -568,11 +606,20 @@ def _rows_text(rows: list[list[str]]) -> str:
 
 
 def _table_block(
-    raw: RawBlock, rows: list[list[str]], repair: Repair, stats: CleanStats | None
+    raw: RawBlock,
+    rows: list[list[str]],
+    repair: Repair,
+    stats: CleanStats | None,
+    keep: bool = False,
 ) -> Block:
-    rows, row_ids, column_ids = _clean_table(rows, repair, stats)
+    given = raw.header_rows is not None
+    rows, row_ids, column_ids = _clean_table(
+        rows, repair, stats, keep, header_given=given, exact=raw.cells_exact
+    )
     block = _block(BlockType.TABLE, _rows_text(rows), raw)
     block.extra["rows"] = rows
+    if raw.header_rows is not None:
+        block.extra["header_rows"] = sum(1 for row in row_ids if row < raw.header_rows)
     block.extra["_columns"] = column_ids
     if raw.spans:
         block.extra["spans"] = _kept_spans(raw.spans, row_ids, column_ids)

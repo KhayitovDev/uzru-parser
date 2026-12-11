@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,10 @@ from .structure import RawBlock, build_blocks, document_title, is_signature
 from .text import CleanStats, compound_pairs, numbering_info
 
 INVISIBLE = str.maketrans("", "", "\ufeff\u200b\u200c\u200d\u2060")
+#: Characters a raised or lowered run may hold to be written as Unicode super- or subscripts.
+SCRIPT_CHARACTERS = "0123456789+-()="
+SUPERSCRIPTS = str.maketrans(SCRIPT_CHARACTERS, "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁽⁾⁼")
+SUBSCRIPTS = str.maketrans(SCRIPT_CHARACTERS, "₀₁₂₃₄₅₆₇₈₉₊₋₍₎₌")
 BULLET = "• "
 HEADING_STYLE_ID = re.compile(r"Heading(\d)")
 HEADING_STYLE_NAME = re.compile(r"(?:heading|заголовок|sarlavha|сарлавҳа)\s*(\d)", re.IGNORECASE)
@@ -29,9 +34,10 @@ RENDERED_BREAK = "w:lastRenderedPageBreak"
 EXPLICIT_BREAK = 'w:br[@w:type="page"]'
 
 
-def parse_docx(path: str | Path) -> Document:
+def parse_docx(path: str | Path, data: bytes | None = None) -> Document:
+    """Parse a DOCX file; with ``data`` it is read from those bytes and ``path`` only names it."""
     path = Path(path)
-    docx = load_docx(str(path))
+    docx = load_docx(BytesIO(data) if data is not None else str(path))
     break_xpath = (
         RENDERED_BREAK if docx.element.body.xpath(f".//{RENDERED_BREAK}") else EXPLICIT_BREAK
     )
@@ -283,6 +289,52 @@ def _font_stats(paragraph: Paragraph, style: _StyleInfo) -> tuple[float | None, 
     return (max(sizes) if sizes else None), (bold_chars / chars if chars else 0.0)
 
 
+def paragraph_text(paragraph: Paragraph) -> str:
+    """The paragraph's text as python-docx reads it (its runs and hyperlinks), with raised
+    and lowered digits written as Unicode superscripts and subscripts: an inserted article
+    "11" + superscript "1" is "11¹-modda", not "111-modda", and H + subscript "2" + O is
+    "H₂O". A raised run holding other text (a word, a footnote mark "*") is kept as it is."""
+    parts: list[str] = []
+    for child in paragraph._p.xpath("w:r | w:hyperlink"):
+        runs = child.xpath("w:r") if child.tag == qn("w:hyperlink") else [child]
+        parts.extend(_run_text(run, paragraph) for run in runs)
+    return "".join(parts)
+
+
+def _run_text(run: Any, paragraph: Paragraph) -> str:
+    text: str = run.text
+    core = text.strip()
+    if not core or any(char not in SCRIPT_CHARACTERS for char in core):
+        return text
+    position = _vertical_position(run, paragraph)
+    if position == "superscript":
+        return text.translate(SUPERSCRIPTS)
+    if position == "subscript":
+        return text.translate(SUBSCRIPTS)
+    return text
+
+
+def _vertical_position(run: Any, paragraph: Paragraph) -> str | None:
+    """ "superscript", "subscript" or "baseline" from the run's own formatting, else from its
+    character style and the styles that one is based on."""
+    properties = run.rPr
+    if properties is None:
+        return None
+    if properties.vertAlign is not None:
+        return str(properties.vertAlign.get(qn("w:val")))
+    if properties.rStyle is None:
+        return None
+    part: Any = paragraph.part  # the document part, which holds the style sheet
+    styles = part.styles.element
+    style = styles.get_by_id(properties.rStyle.val)
+    while style is not None:
+        if style.rPr is not None and style.rPr.vertAlign is not None:
+            return str(style.rPr.vertAlign.get(qn("w:val")))
+        based_on = style.basedOn.val if style.basedOn is not None else None
+        style = styles.get_by_id(based_on) if based_on else None
+    return None
+
+
 def _paragraph_block(
     paragraph: Paragraph, page: int, styles: _StyleCache, numbering: _Numbering
 ) -> tuple[RawBlock, _Extra]:
@@ -294,7 +346,7 @@ def _paragraph_block(
     numbered = num is not None and num[0] != "0"
     list_item = level is None and (numbered or style.list_style)
     size, bold = _font_stats(paragraph, style)
-    text = paragraph.text.translate(INVISIBLE)  # a byte-order mark is no text
+    text = paragraph_text(paragraph).translate(INVISIBLE)  # a byte-order mark is no text
     marker = numbering.label(*num) if numbered and num is not None and text.strip() else None
     if list_item and text.strip():
         text = f"{marker} {text}" if marker else f"{BULLET}{text}"
@@ -447,7 +499,8 @@ def _table_block(table: Table, page: int) -> RawBlock:
         previous = None
         for cell in row.cells:
             if cell._tc is not previous:
-                cells.append(cell.text if cell._tc.getparent() is row._tr else "")
+                text = "\n".join(paragraph_text(p) for p in cell.paragraphs)
+                cells.append(text if cell._tc.getparent() is row._tr else "")
             previous = cell._tc
         rows.append(cells)
     return RawBlock(text="", page=page, rows=rows)

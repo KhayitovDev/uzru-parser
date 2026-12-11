@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .config import LEAD_IN_TOKENS, MIN_CHUNK_TOKENS
+from .config import LEAD_IN_TOKENS, MIN_CHUNK_TOKENS, TABLE_CAPTION_WORDS
 from .models import Block, BlockType, Document, LanguageInfo
-from .text import detect_language, estimate_tokens, names_appendix, split_sentences
+from .text import (
+    detect_language,
+    estimate_tokens,
+    names_appendix,
+    numbered_title,
+    split_sentences,
+)
 
 PARAGRAPH_JOINER = "\n\n"
 DEFAULT_SKIP_ROLES = ("toc", "back_matter", "title_page")
@@ -47,6 +54,9 @@ class _Unit:
     rows: list[list[str]] = field(default_factory=list)  # the table rows the unit holds
     header: list[list[str]] = field(default_factory=list)  # its table's header rows
     is_header: bool = False  # the unit holds the table's header rows
+    #: The numbered section rows of its table above the unit ("9-boʻlim ...", "9.3 ..."),
+    #: outermost first: repeated with the header when the table goes on in a new chunk.
+    context: list[list[str]] = field(default_factory=list)
     role: str | None = None  # the block's role ("formula", "image", ...)
 
 
@@ -106,10 +116,13 @@ class Chunker:
 
     def _table_units(self, block: Block, index: int) -> list[_Unit]:
         """A table that fits is one unit. A larger one is cut between rows only: its header
-        rows form the first unit and every row its own, so no chunk ends inside a row and a
-        chunk that goes on with the table can repeat the header."""
+        rows form the first unit and every row its own (an item row together with the rows
+        that go on with it), so no chunk ends inside a row, and a chunk that goes on with the
+        table can repeat the header and the section rows above its first row."""
         rows = [row for row in block.extra["rows"] if any(cell.strip() for cell in row)]
-        header = rows[: header_row_count(rows, block.extra.get("spans", []))]
+        given = block.extra.get("header_rows")  # stated by the format (a Markdown table)
+        count = given if given is not None else header_row_count(rows, block.extra.get("spans", []))
+        header = rows[:count]
         page_end = block.extra.get("page_end", block.page)
         text = "\n".join(row_text(row) for row in rows)
         tokens = self._count(text)
@@ -143,10 +156,25 @@ class Chunker:
                     is_header=True,
                 )
             )
-        for row in rows[len(header) :]:
-            line = row_text(row)
-            parts = self._fit(line, " ")
-            for number, part in enumerate(parts):
+        sections: list[tuple[int, list[str]]] = []  # section rows above, outermost first
+        for group in _row_groups(rows[len(header) :]):
+            level = _section_level(group[0]) if len(group) == 1 else None
+            while level is not None and sections and sections[-1][0] >= level:
+                sections.pop()
+            context = [row for _, row in sections]
+            if level is not None:
+                sections.append((level, group[0]))
+            lines = [row_text(row) for row in group]
+            whole = "\n".join(lines)
+            if self._count(whole) <= self.max_tokens:
+                pieces = [(whole, group)]
+            else:  # too large to keep together: row by row, words as a last resort
+                pieces = [
+                    (part, [row] if number == 0 else [])
+                    for row, line in zip(group, lines, strict=True)
+                    for number, part in enumerate(self._fit(line, " "))
+                ]
+            for part, part_rows in pieces:
                 units.append(
                     _Unit(
                         part,
@@ -156,8 +184,9 @@ class Chunker:
                         "\n",
                         page_end,
                         table=index,
-                        rows=[row] if number == 0 else [],
+                        rows=part_rows,
                         header=header,
+                        context=context,
                     )
                 )
         units[0].joiner = PARAGRAPH_JOINER
@@ -219,6 +248,10 @@ CONTENT_TYPES = {
 MAIN_CONTENT_SHARE = 0.7
 #: A header cell has at most this many words; a longer cell is data.
 HEADER_CELL_WORDS = 12
+#: The number opening an item row ("9.3.3", "12", "1.", "1)", "a)").
+ITEM_NUMBER = re.compile(r"^(?:\d+(?:\.\d+)*\.?|\d+\)|[^\W\d_]\))$")
+#: The number opening a section title ("9" in "9-boʻlim ...", "9.3" in "9.3 Kapital ...").
+LEADING_NUMBER = re.compile(r"\s*(\d+(?:\.\d+)*)")
 
 
 def row_text(row: list[str]) -> str:
@@ -237,6 +270,8 @@ def header_row_count(rows: list[list[str]], spans: list[dict[str, int]]) -> int:
     if len(first) == 1 and width >= 3:
         if not any(char.isalpha() for char in first[0]):
             return 0  # a stray mark, such as the quote opening an amended text
+        if numbered_title(first[0]):
+            return 0  # the table opens with a section row ("1-boʻlim. ..."): no header
         if len(rows) > 1 and first[0] in (cell.strip() for cell in rows[1]):
             return 0  # a label merged down the first column: the rows are data
         start = 1
@@ -247,7 +282,12 @@ def header_row_count(rows: list[list[str]], spans: list[dict[str, int]]) -> int:
     repeated_across = any(a.strip() and a == b for a, b in zip(top, top[1:], strict=False))
     merged_down = any(a.strip() and a == b for a, b in zip(top, below, strict=False))
     two_level = (spanned or repeated_across) and merged_down or spanned
-    if two_level and start + 2 < len(rows) and _header_like(_filled(below)):
+    if (
+        two_level
+        and start + 2 < len(rows)
+        and _header_like(_filled(below))
+        and _sub_labels(_filled(below))
+    ):
         return start + 2
     return start + 1
 
@@ -256,12 +296,62 @@ def _filled(row: list[str]) -> list[str]:
     return [cell.strip() for cell in row if cell.strip()]
 
 
+def _sub_labels(cells: list[str]) -> bool:
+    """A second header row labels the columns under the first: several labels, or one short
+    unit written across ("(mlrd soʻm)"). One longer text across the table is a section title
+    ("1-boʻlim. Banklar tomonidan prudensial normativlar buzilishi"), the first data row."""
+    labels = set(cells)
+    if len(labels) > 1:
+        return True
+    return bool(labels) and len(cells[0].split()) <= TABLE_CAPTION_WORDS
+
+
+def _section_level(row: list[str]) -> int | None:
+    """The depth of a numbered section title written across the table, from its number
+    ("1-boʻlim. Banklar ..." 1, "9.3 Kapital ..." 2); ``None`` for any other row."""
+    texts = {" ".join(cell.split()) for cell in row if cell.strip()}
+    if len(row) < 2 or len(texts) != 1:
+        return None
+    text = texts.pop()
+    if not numbered_title(text):
+        return None
+    number = LEADING_NUMBER.match(text)
+    return len(number.group(1).split(".")) if number else 1
+
+
+def _row_groups(rows: list[list[str]]) -> list[list[list[str]]]:
+    """Rows that read together: an item row (its first cell a number such as "9.3.3") and the
+    rows below it that go on with it, whose first cell is empty or repeats that number (a
+    number cell merged down over them)."""
+    groups: list[list[list[str]]] = []
+    for row in rows:
+        item = groups[-1][0] if groups else None
+        if item is not None and _item_row(item) and _goes_on(row, item):
+            groups[-1].append(row)
+        else:
+            groups.append([row])
+    return groups
+
+
+def _item_row(row: list[str]) -> bool:
+    return bool(row) and bool(ITEM_NUMBER.match(row[0].strip())) and len(_filled(row)) > 1
+
+
+def _goes_on(row: list[str], item: list[str]) -> bool:
+    first = row[0].strip() if row else ""
+    if first and first != item[0].strip():
+        return False
+    return any(cell.strip() for cell in row[1:]) and _section_level(row) is None
+
+
 def _header_like(cells: list[str]) -> bool:
     """Column labels: not all numbers, not a numbered item, no cell a long sentence."""
     if not cells or all(_is_number(cell) for cell in cells):
         return False
     if _is_number(cells[0].rstrip(".)")) or not any(char.isalpha() for c in cells for char in c):
         return False
+    if numbered_title(cells[0]):
+        return False  # a numbered section or item row ("1-boʻlim. ...", "9.3 Kapital ...")
     return all(len(cell.split()) <= HEADER_CELL_WORDS and cell[-1] not in ".;" for cell in cells)
 
 
@@ -319,8 +409,9 @@ class _Run:
             self.units = self.units[: len(self.units) - len(lead)]
             self.flush(carry_overlap=True)
             self.units = lead
-            if unit.table is not None and unit.header and not unit.is_header:
-                # The table goes on in this chunk: its header comes first, no old rows.
+            if unit.table is not None and (unit.header or unit.context) and not unit.is_header:
+                # The table goes on in this chunk: its column labels and the section rows
+                # above this row come first, no old rows.
                 self.carry = []
                 self.units.append(self._repeated_header(unit))
         if self.carry and self._tokens() + unit.tokens > max_tokens:
@@ -329,7 +420,7 @@ class _Run:
         self.units.append(unit)
 
     def _repeated_header(self, unit: _Unit) -> _Unit:
-        text = "\n".join(row_text(row) for row in unit.header)
+        text = "\n".join(row_text(row) for row in [*unit.header, *unit.context])
         unit.joiner = "\n"
         return _Unit(
             text,
@@ -343,6 +434,7 @@ class _Run:
             rows=unit.header,
             header=unit.header,
             is_header=True,
+            context=unit.context,
         )
 
     def _lead_in(self) -> list[_Unit]:
@@ -446,6 +538,8 @@ class _Run:
                 # A header that is not the table's own first unit was repeated: the table
                 # began in an earlier chunk.
                 entry["continued"] = entry["continued"] or self._table_seen(unit.table)
+                if unit.context:
+                    entry["context"] = unit.context
             else:
                 entry["rows"].extend(unit.rows)
         if tables:
