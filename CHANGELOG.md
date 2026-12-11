@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.2 (2026-12-11)
+
+- Release: PyPI uploads no longer add sigstore attestations, whose service failed every
+  upload of 0.3.1, so 0.3.1 never reached PyPI. The Intel macOS release test installs
+  PyMuPDF 1.x, which still has a ready-made package for that platform (2.x is built from
+  source there, which took half an hour). The package is the same as 0.3.0.
+
 ## 0.3.1 (2026-12-11)
 
 - Release builds: the macOS Apple Silicon wheel is built on GitHub's current macOS runner
