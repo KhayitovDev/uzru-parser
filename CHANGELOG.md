@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.5 (2026-12-12)
+
+- Tables: every cell keeps its column in the text. An empty cell in a data row is written
+  "—", so the values after it no longer move into its column ("A-2 | 11 | — | 31 | 41",
+  not "A-2 | 11 | 31 | 41"); empty cells closing a row are left out. Block text,
+  `document.text` and chunk text are written by one function (`uzru_parser.cells`), so
+  they always read the same. A real "0" or "-" is kept.
+- Merged cells: written once across the columns they cover (a section title across the
+  table stays one cell) and repeated in the rows they cover down, so each row reads on its
+  own; a long merged text is written "〃" there. A row holding a single note or title is
+  written alone.
+- Two-level headers (an upper label merged over several columns) are one line with a full
+  label per column ("Kod | 1-chorak Reja | 1-chorak Fakt | ..."), repeated as such when a
+  table goes on in a new chunk; cells written "Label: value" get the full label too.
+- DOCX: a table cell is read in its grid column, and merged cells are recorded, so a cell
+  merged across columns no longer moves the cells after it to the left.
+- Plain text: lines aligned in columns with spaces (three or more lines, parts starting at
+  the same positions) are a table, an empty cell kept as "—"; lines set out in short parts
+  but not in columns keep their line breaks; prose is joined as before.
+- Markdown: links keep their address: "[guide](https://x.uz)" is "guide (https://x.uz)",
+  written once when the text is the address.
+
 ## 0.3.4 (2026-12-11)
 
 Fixes found by Contextly (RAG over Uzbek and Russian documents, `max_tokens=400`,

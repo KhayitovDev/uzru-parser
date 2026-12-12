@@ -31,6 +31,14 @@ UNESCAPED_PIPE = re.compile(r"(?<!\\)\|")
 #: A line that is only a row number ("9.3.3"): a table copied out of Word into text puts
 #: each cell on a line of its own, so the lines up to the next such number are one row.
 ROW_NUMBER = re.compile(r"\d+(?:\.\d+)+\.?")
+#: Words set apart from the next by two or more spaces: a part of a line set out in columns.
+PART = re.compile(r"\S+(?: \S+)*")
+#: A table aligned with spaces has at least this many lines, its parts starting at the same
+#: columns, give or take this many characters.
+MIN_ALIGNED_ROWS = 3
+ALIGN_TOLERANCE = 1
+#: Lines set out in parts of at most this many words keep their line breaks.
+SPACED_PART_WORDS = 3
 
 
 def decode_text(data: bytes, name: str) -> tuple[str, str]:
@@ -93,12 +101,77 @@ def text_blocks(text: str) -> list[RawBlock]:
                 blocks.append(_table(lines[start:end]))
                 start = end
                 continue
+            end, rows = _aligned_table(lines, start)
+            if rows:
+                blocks.append(RawBlock(text="", page=1, rows=rows, cells_exact=True))
+                start = end
+                continue
+            end = _spaced_end(lines, start)
+            if end > start:  # set out in parts, but not clearly in columns: line by line
+                blocks.extend(RawBlock(text=line.strip(), page=1) for line in lines[start:end])
+                start = end
+                continue
             end = start + 1
-            while end < len(lines) and _table_end(lines, end) == end:
+            while end < len(lines) and not _starts_special(lines, end):
                 end += 1
             blocks.extend(_line_blocks(lines[start:end]))
             start = end
     return blocks
+
+
+def _starts_special(lines: list[str], start: int) -> bool:
+    """A table or a set of spaced-out lines starts at ``lines[start]``."""
+    return (
+        _table_end(lines, start) > start
+        or bool(_aligned_table(lines, start)[1])
+        or _spaced_end(lines, start) > start
+    )
+
+
+def _parts(line: str) -> list[tuple[int, str]]:
+    """The parts of a line set apart by two or more spaces, with the column each starts at."""
+    return [(match.start(), match.group()) for match in PART.finditer(line)]
+
+
+def _aligned_table(lines: list[str], start: int) -> tuple[int, list[list[str]]]:
+    """The table aligned with spaces that starts at ``lines[start]``: MIN_ALIGNED_ROWS or more
+    lines whose parts all start at the same columns (within ALIGN_TOLERANCE), each part in the
+    column it starts at, so a missing value leaves its cell empty. ``(start, [])`` if none."""
+    end = start
+    while end < len(lines) and "\t" not in lines[end] and len(_parts(lines[end])) >= 2:
+        end += 1
+    while end - start >= MIN_ALIGNED_ROWS:
+        block = [_parts(line) for line in lines[start:end]]
+        columns = [column for column, _ in max(block, key=len)]
+        rows: list[list[str]] = []
+        for parts in block:
+            cells = [""] * len(columns)
+            for column, text in parts:
+                near = [i for i, c in enumerate(columns) if abs(c - column) <= ALIGN_TOLERANCE]
+                if not near or cells[near[0]]:
+                    break
+                cells[near[0]] = text
+            else:
+                rows.append(cells)
+                continue
+            break
+        if len(rows) == len(block):
+            return end, rows
+        end -= 1  # the last line may be text after the table
+    return start, []
+
+
+def _spaced_end(lines: list[str], start: int) -> int:
+    """The end of two or more lines set out in short parts ("Ijrochi:  A. Karimov  tel.
+    123"), which keep their line breaks; ``start`` when there are none. Prose with a double
+    space here and there has long parts, and is joined as usual."""
+    end = start
+    while end < len(lines) and "\t" not in lines[end]:
+        parts = _parts(lines[end])
+        if len(parts) < 2 or any(len(text.split()) > SPACED_PART_WORDS for _, text in parts):
+            break
+        end += 1
+    return end if end - start >= 2 else start
 
 
 def _line_blocks(lines: list[str]) -> list[RawBlock]:

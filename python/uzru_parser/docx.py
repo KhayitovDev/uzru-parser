@@ -11,7 +11,7 @@ from typing import Any
 from docx import Document as load_docx
 from docx.oxml.ns import qn
 from docx.styles.style import BaseStyle
-from docx.table import Table
+from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
 
 from . import config
@@ -518,17 +518,35 @@ def _text_box_paragraphs(element: Any, docx: Any) -> list[Paragraph]:
 
 
 def _table_block(table: Table, page: int) -> RawBlock:
-    """The table's rows. A cell merged across columns is read once; a cell merged down over
-    rows keeps its text in its first row only (python-docx repeats it in every row it
-    covers), so a merged header or label does not repeat as rows of its own."""
+    """The table's rows, a cell in each grid column. A cell merged across columns holds its
+    text in its first column; a cell merged down keeps its text in its first row (python-docx
+    repeats it in every row it covers), so a merged header or label does not repeat as rows
+    of its own. Both are recorded as spans, so the text can write them once or repeat them."""
     rows: list[list[str]] = []
-    for row in table.rows:
-        cells: list[str] = []
-        previous = None
-        for cell in row.cells:
-            if cell._tc is not previous:
-                text = "\n".join(paragraph_text(p) for p in cell.paragraphs)
-                cells.append(text if cell._tc.getparent() is row._tr else "")
-            previous = cell._tc
+    spans: list[tuple[int, int, int, int]] = []
+    down: dict[int, tuple[int, int, int, int]] = {}  # column -> its open merge down
+    for number, tr in enumerate(table._tbl.tr_lst):
+        before = tr.xpath("./w:trPr/w:gridBefore/@w:val")
+        column = int(before[0]) if before else 0
+        cells = [""] * column
+        for tc in tr.tc_lst:
+            width = max(tc.grid_span, 1)
+            merge = tc.vMerge
+            if merge == "continue" and column in down:
+                top, left, height, span_width = down[column]
+                down[column] = (top, left, height + 1, span_width)
+                cells += [""] * width
+            else:
+                for start in [c for c in down if column <= c < column + width]:
+                    spans.append(down.pop(start))
+                text = "\n".join(paragraph_text(p) for p in _Cell(tc, table).paragraphs)
+                cells += [text] + [""] * (width - 1)
+                if merge == "restart":
+                    down[column] = (number, column, 1, width)
+                elif width > 1:
+                    spans.append((number, column, 1, width))
+            column += width
         rows.append(cells)
-    return RawBlock(text="", page=page, rows=rows)
+    spans += down.values()
+    kept = sorted(span for span in spans if span[2] > 1 or span[3] > 1)
+    return RawBlock(text="", page=page, rows=rows, spans=kept or None)
