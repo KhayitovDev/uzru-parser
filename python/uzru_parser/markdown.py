@@ -112,8 +112,21 @@ def _front_matter(lines: list[str]) -> tuple[str | None, int]:
     return None, 0  # no closing line: not front matter
 
 
+def ocr_blocks(text: str, page: int) -> list[RawBlock]:
+    """An OCR model's answer (Markdown) as raw blocks of ``page``. A "#" line is only a
+    heading candidate: whether it is a heading, and at what level, is decided over the whole
+    document, as for its other lines."""
+    reader = _Reader(ocr=True)
+    reader.read(text.split("\n"))
+    for raw in reader.blocks:
+        raw.page = page
+        raw.source = "ocr"
+    return reader.blocks
+
+
 @dataclass
 class _Reader:
+    ocr: bool = False  # an OCR model's answer: its "#" lines are candidates, not headings
     blocks: list[RawBlock] = field(default_factory=list)
     paragraph: list[str] = field(default_factory=list)
     list_indents: list[int] = field(default_factory=list)  # open lists' indentation
@@ -181,7 +194,9 @@ class _Reader:
         self.blocks.append(RawBlock(text=text, page=1))
 
     def _heading(self, text: str, level: int) -> None:
-        if text:
+        if text and self.ocr:
+            self.blocks.append(RawBlock(text=text, page=1, layout_title=True))
+        elif text:
             self.blocks.append(
                 RawBlock(text=text, page=1, heading_level=level, heading_source=MARKUP)
             )
@@ -230,7 +245,7 @@ class _Reader:
             line = lines[end]
             inner.append(QUOTE.sub("", line, count=1) if QUOTE.match(line) else line)
             end += 1
-        quoted = _Reader()
+        quoted = _Reader(ocr=self.ocr)
         quoted.read(inner)
         self.blocks.extend(quoted.blocks)
         return end

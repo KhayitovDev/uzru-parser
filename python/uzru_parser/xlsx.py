@@ -19,6 +19,8 @@ from zipfile import ZipFile
 
 from .assemble import assemble_document
 from .models import Document, Page
+from .ocr import OcrSettings
+from .pictures import Picture, emu_size, read_pictures
 from .structure import RawBlock, build_blocks, document_title
 from .text import CleanStats, compound_pairs
 
@@ -53,10 +55,14 @@ EPOCH_1900 = dt.datetime(1899, 12, 30)
 EPOCH_1904 = dt.datetime(1904, 1, 1)
 
 
-def parse_xlsx(path: str | Path, data: bytes | None = None) -> Document:
+def parse_xlsx(
+    path: str | Path, data: bytes | None = None, ocr: OcrSettings | None = None
+) -> Document:
     """Parse an XLSX workbook; with ``data`` it is read from those bytes and ``path`` only
-    names it."""
+    names it. With ``ocr`` the large pictures on a sheet are read, their text under the
+    sheet's heading."""
     path = Path(path)
+    pictures: list[Picture] = []
     with ZipFile(BytesIO(data) if data is not None else path) as archive:
         workbook = _Workbook(archive)
         raw_blocks: list[RawBlock] = []
@@ -65,10 +71,19 @@ def parse_xlsx(path: str | Path, data: bytes | None = None) -> Document:
             page = len(names) + 1
             names.append(name)
             raw_blocks.append(RawBlock(text=name, page=page, heading_level=1))
+            if ocr is not None:
+                pictures += _sheet_pictures(archive, member, page, len(raw_blocks))
             with archive.open(member) as sheet:
                 raw_blocks.extend(_sheet_blocks(_read_sheet(sheet, workbook), page, workbook))
         title = _core_title(archive)
     pages = [Page(number=number) for number in range(1, max(len(names), 1) + 1)]
+    ocr_extra: dict[str, object] = {}
+    if ocr is not None and pictures:
+        texts = read_pictures(pictures, ocr, None)
+        raw_blocks = texts.place(raw_blocks)
+        for number, report in texts.reports.items():
+            pages[number - 1].extra["ocr"] = report
+        ocr_extra = texts.skipped_extra()
     stats = CleanStats()
     compounds = compound_pairs(raw.text for raw in raw_blocks)
     blocks = build_blocks(raw_blocks, compounds=compounds, stats=stats, page_layout=False)
@@ -86,8 +101,45 @@ def parse_xlsx(path: str | Path, data: bytes | None = None) -> Document:
             "formulas_without_value": workbook.formulas_without_value,
             "empty_rows_skipped": workbook.empty_rows_skipped,
             **stats.as_dict(),
+            **ocr_extra,
         },
     )
+
+
+def _sheet_pictures(archive: ZipFile, member: str, page: int, position: int) -> list[Picture]:
+    """The pictures drawn on a sheet, with their shown size, in the drawing's order."""
+    found: list[Picture] = []
+    for kind, drawing in _relationships(
+        archive, _rels_path(member), posixpath.dirname(member)
+    ).values():
+        if kind != "drawing" or drawing not in archive.namelist():
+            continue
+        media = _relationships(archive, _rels_path(drawing), posixpath.dirname(drawing))
+        for anchor in fromstring(archive.read(drawing)):
+            for element in anchor.iter():
+                if _local(element.tag) != "pic":
+                    continue
+                blip = next((e for e in element.iter() if _local(e.tag) == "blip"), None)
+                # The shown size (a:xfrm/a:ext), not an extension list's a:ext.
+                ext = next(
+                    (e for e in element.iter() if _local(e.tag) == "ext" and e.get("cx")), None
+                )
+                if ext is None:
+                    ext = next((e for e in anchor if _local(e.tag) == "ext" and e.get("cx")), None)
+                embed = next(
+                    (
+                        v
+                        for k, v in (blip.attrib if blip is not None else {}).items()
+                        if _local(k) == "embed"
+                    ),
+                    "",
+                )
+                kind_and_target = media.get(embed)
+                if kind_and_target is None or kind_and_target[1] not in archive.namelist():
+                    continue
+                size = emu_size(ext.get("cx"), ext.get("cy")) if ext is not None else None
+                found.append(Picture(archive.read(kind_and_target[1]), page, size, position))
+    return found
 
 
 class _Workbook:

@@ -10,6 +10,7 @@ from .models import (
     LanguageInfo,
     Page,
 )
+from .ocr import OcrImage, OcrResult, openai_ocr
 from .parser import DocumentError, Parser, parse
 
 __all__ = [
@@ -21,9 +22,12 @@ __all__ = [
     "DocumentError",
     "DocumentMetadata",
     "LanguageInfo",
+    "OcrImage",
+    "OcrResult",
     "Page",
     "Parser",
     "__version__",
     "chunk",
+    "openai_ocr",
     "parse",
 ]

@@ -111,6 +111,11 @@ class RawBlock:
     #: Every table row is one row as written (a line of a text file): never joined with the
     #: row below as a header written over two lines.
     whole_rows: bool = False
+    #: Where the text comes from when not the file itself: "ocr" for text an OCR model read
+    #: (it has no fonts, so headings are judged by their text alone).
+    source: str | None = None
+    #: The last page of a table continued over several pages.
+    page_end: int | None = None
     layout_title: bool = False  # the optional layout model sees a title here
 
 
@@ -571,6 +576,8 @@ def _continues_table(
     continuation leaves empty still lines up."""
     if previous.type is not BlockType.TABLE:
         return False
+    if previous.extra.get("source") == "ocr" or block.extra.get("source") == "ocr":
+        return False  # OCR tables have no position; they were joined by their header
     if block.page != previous.extra.get("page_end", previous.page) + 1:
         return False
     if not _table_columns(block):
@@ -721,6 +728,10 @@ def _block(block_type: BlockType, text: str, raw: RawBlock, level: int | None = 
     )
     if raw.role:
         block.extra["role"] = raw.role
+    if raw.source:
+        block.extra["source"] = raw.source
+    if raw.page_end and raw.page_end != raw.page:
+        block.extra["page_end"] = raw.page_end
     if raw.footnote_refs:
         block.extra["footnote_refs"] = list(raw.footnote_refs)
     return block
@@ -859,6 +870,7 @@ def _piece(raw: RawBlock, lines: list[str], **changes: object) -> RawBlock:
         font=raw.font,
         italic=raw.italic,
         layout_title=raw.layout_title,
+        source=raw.source,
     )
     for name, value in changes.items():
         setattr(part, name, value)
@@ -1270,15 +1282,17 @@ def _decide_headings(
             kind = _kind(text, raw, use_profile)
             headings.append(_Heading(known.source, kind, size, known.level))
             continue
+        # Text read by OCR has no fonts: the profile of the file's styles says nothing on it.
+        styled_file = use_profile and profile is not None and raw.source != "ocr"
         heading_style = (
-            use_profile and profile is not None and profile.rank(style_of(raw)) is not None
+            styled_file and profile is not None and profile.rank(style_of(raw)) is not None
         )
         signals = _signals(text, raw, body_size, heading_style)
         if signals is None:
             headings.append(None)
             continue
         styled_look = bool(signals & {"bigger", "bold", "uppercase"})
-        if use_profile and profile is not None:
+        if styled_file and profile is not None:
             above = prepared[index - 1][0] if index else None
             under_heading = (
                 above is not None
@@ -1300,8 +1314,11 @@ def _decide_headings(
                 and ("keyword" in signals or _set_apart(index, prepared, profile))
             )
         else:
-            accepted = len(signals) >= config.MIN_HEADING_SIGNALS or (
-                raw.layout_title and bool(signals)
+            # An OCR model's "#" line (``layout_title``) that reads like a heading is one.
+            accepted = (
+                len(signals) >= config.MIN_HEADING_SIGNALS
+                or (raw.layout_title and bool(signals))
+                or (raw.layout_title and raw.source == "ocr")
             )
         if not accepted:
             headings.append(None)
@@ -2067,7 +2084,9 @@ def _out_of_flow(block: Block) -> bool:
 def _runs_on(previous: Block, block: Block) -> bool:
     """Plain text that visibly continues: no sentence end before, a small letter after, on
     the same or the next page."""
-    if previous.type not in (BlockType.PARAGRAPH, BlockType.LIST):
+    if previous.type not in (BlockType.PARAGRAPH, BlockType.LIST) or _into_ocr_list(
+        previous, block
+    ):
         return False
     if block.type is not BlockType.PARAGRAPH or block.extra.get("role") or not block.text:
         return False
@@ -2101,10 +2120,19 @@ def _merge_into(previous: Block, block: Block, repair: Repair) -> None:
     previous.language = detect_language(previous.text)
 
 
+def _into_ocr_list(previous: Block, block: Block) -> bool:
+    """Text read by OCR is never joined into a list item: the model writes each item on its
+    own line, so what follows one is not its continuation."""
+    ocr = previous.extra.get("source") == "ocr" or block.extra.get("source") == "ocr"
+    return ocr and previous.type is BlockType.LIST
+
+
 def _is_continuation(previous: Block, block: Block, page_layout: bool) -> bool:
     """``block`` goes on with the sentence ``previous`` leaves open, across a page break or,
     in a source without page layout (DOCX made by OCR), across a paragraph break."""
-    if previous.type not in (BlockType.PARAGRAPH, BlockType.LIST):
+    if previous.type not in (BlockType.PARAGRAPH, BlockType.LIST) or _into_ocr_list(
+        previous, block
+    ):
         return False
     tail = _is_sentence_tail(previous, block)
     if block.type is not BlockType.PARAGRAPH and not tail:
