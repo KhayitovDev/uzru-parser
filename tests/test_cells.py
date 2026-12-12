@@ -355,3 +355,54 @@ def test_two_equal_rows_are_not_joined_into_one_header(tmp_path: Path) -> None:
         "Olma | Nok",
         "Uzum | Anor",
     ]
+
+
+# --- Plain text: a cell one space before the next column -----------------------------------
+
+STAJ = [
+    "Стаж            Устама      Қайта кўриш",
+    "7-15 йил        18%         икки йилда",
+    "15 йилдан ортиқ 27%         икки йилда",
+]
+
+
+def test_a_cell_one_space_before_the_next_column_is_its_own_cell() -> None:
+    assert text_blocks("\n".join(STAJ) + "\n") == [
+        (
+            "TABLE",
+            "Стаж | Устама | Қайта кўриш\n7-15 йил | 18% | икки йилда\n"
+            "15 йилдан ортиқ | 27% | икки йилда",
+        )
+    ]
+
+
+def test_such_a_row_in_the_middle_does_not_end_the_table() -> None:
+    lines = [STAJ[0], STAJ[2], STAJ[1], "30 йилдан ортиқ 35%         ҳар йили"]
+    assert text_blocks("\n".join(lines) + "\n") == [
+        (
+            "TABLE",
+            "Стаж | Устама | Қайта кўриш\n15 йилдан ортиқ | 27% | икки йилда\n"
+            "7-15 йил | 18% | икки йилда\n30 йилдан ортиқ | 35% | ҳар йили",
+        )
+    ]
+
+
+def test_a_blank_column_range_is_still_an_empty_cell() -> None:
+    lines = [*STAJ, "1-7 йил                     ҳар йили"]
+    blocks = text_blocks("\n".join(lines) + "\n")
+    assert blocks[0][1].split("\n")[-1] == "1-7 йил | — | ҳар йили"
+
+
+def test_a_word_across_a_column_position_is_not_split() -> None:
+    lines = [*STAJ, "15-йилдан-ортиқроқ 30%       ҳар йили"]
+    blocks = text_blocks("\n".join(lines) + "\n")
+    assert blocks[0][1].split("\n")[-1] == "15-йилдан-ортиқроқ | 30% | ҳар йили"
+
+
+def test_a_cyrillic_paragraph_is_not_a_table() -> None:
+    text = (
+        "Ушбу низом банклар томонидан валюта операцияларини амалга ошириш\n"
+        "тартибини белгилайди ва барча банклар учун мажбурий ҳисобланади.\n"
+        "Низом расмий эълон қилинган кундан бошлаб кучга киради.\n"
+    )
+    assert [kind for kind, _ in text_blocks(text)] == ["PARAGRAPH"]
