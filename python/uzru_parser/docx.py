@@ -17,6 +17,8 @@ from docx.text.paragraph import Paragraph
 from . import config
 from .assemble import assemble_document
 from .models import Document, Page
+from .ocr import OcrSettings
+from .pictures import Picture, emu_size, read_pictures
 from .structure import RawBlock, build_blocks, document_title, is_signature
 from .text import CleanStats, compound_pairs, numbering_info
 
@@ -35,10 +37,17 @@ HEADING_STYLE_NAME = re.compile(r"(?:heading|заголовок|sarlavha|сар�
 MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 RENDERED_BREAK = "w:lastRenderedPageBreak"
 EXPLICIT_BREAK = 'w:br[@w:type="page"]'
+VML = "urn:schemas-microsoft-com:vml"
+VML_SIZE = re.compile(r"(width|height)\s*:\s*([\d.]+)\s*(pt|in|cm|mm|px)?", re.IGNORECASE)
+VML_UNITS = {"pt": 1.0, "in": 72.0, "cm": 72 / 2.54, "mm": 72 / 25.4, "px": 0.75, "": 0.75}
 
 
-def parse_docx(path: str | Path, data: bytes | None = None) -> Document:
-    """Parse a DOCX file; with ``data`` it is read from those bytes and ``path`` only names it."""
+def parse_docx(
+    path: str | Path, data: bytes | None = None, ocr: OcrSettings | None = None
+) -> Document:
+    """Parse a DOCX file; with ``data`` it is read from those bytes and ``path`` only names it.
+    With ``ocr`` the large pictures (inline or floating) are read, their text placed where
+    the picture stands."""
     path = Path(path)
     docx = load_docx(BytesIO(data) if data is not None else str(path))
     break_xpath = (
@@ -49,6 +58,7 @@ def parse_docx(path: str | Path, data: bytes | None = None) -> Document:
     extras: dict[int, _Extra] = {}
     styles = _StyleCache()
     numbering = _Numbering(docx)
+    pictures: list[Picture] = []
     page = 1
     for child in docx.element.body.iterchildren():
         if child.tag == qn("w:p"):
@@ -58,9 +68,13 @@ def parse_docx(path: str | Path, data: bytes | None = None) -> Document:
                 raw, extra = _paragraph_block(part, page, styles, numbering)
                 raw_blocks.append(raw)
                 extras[id(raw)] = extra
+            if ocr is not None:
+                pictures += _pictures(child, docx, page, len(raw_blocks))
             page += len(paragraph._p.xpath(f".//{break_xpath}"))
         elif child.tag == qn("w:tbl"):
             raw_blocks.append(_table_block(Table(child, docx), page))
+            if ocr is not None:
+                pictures += _pictures(child, docx, page, len(raw_blocks))
     _mark_spacing(raw_blocks, extras)
     _mark_bold_subheadings(raw_blocks, extras)
     # The title the document shows comes first: Word's property is often a leftover
@@ -69,6 +83,13 @@ def parse_docx(path: str | Path, data: bytes | None = None) -> Document:
 
     last_page = max(page, 1)
     pages = [Page(number=number) for number in range(1, last_page + 1)]
+    ocr_extra: dict[str, object] = {}
+    if ocr is not None and pictures:
+        texts = read_pictures(pictures, ocr, _page_area(docx))
+        raw_blocks = texts.place(raw_blocks)
+        for number, report in texts.reports.items():
+            pages[number - 1].extra["ocr"] = report
+        ocr_extra = texts.skipped_extra()
     properties = docx.core_properties
     stats = CleanStats()
     compounds = compound_pairs(raw.text for raw in raw_blocks)
@@ -80,8 +101,52 @@ def parse_docx(path: str | Path, data: bytes | None = None) -> Document:
         blocks,
         title=title or document_title(blocks),
         author=properties.author,
-        extra={"pages_approximate": True, **stats.as_dict()},
+        extra={"pages_approximate": True, **stats.as_dict(), **ocr_extra},
     )
+
+
+def _page_area(docx: Any) -> float | None:
+    """The first section's page area in points (pictures are measured against it)."""
+    section = docx.sections[0] if len(docx.sections) else None
+    if section is None or not section.page_width or not section.page_height:
+        return None
+    return float(section.page_width.pt * section.page_height.pt)
+
+
+def _pictures(element: Any, docx: Any, page: int, position: int) -> list[Picture]:
+    """The pictures inside ``element``: drawings (inline or floating) and older VML images,
+    with their shown size. A picture stored twice (a drawing and its VML fallback) counts
+    once."""
+    found: list[Picture] = []
+    related = docx.part.related_parts
+    for drawing in element.iter(qn("w:drawing")):
+        if any(ancestor.tag == MC_FALLBACK for ancestor in drawing.iterancestors()):
+            continue
+        extent = next(drawing.iter(qn("wp:extent")), None)
+        size = emu_size(extent.get("cx"), extent.get("cy")) if extent is not None else None
+        for blip in drawing.iter(qn("a:blip")):
+            part = related.get(blip.get(qn("r:embed")) or blip.get(qn("r:link")) or "")
+            if part is not None:
+                found.append(Picture(part.blob, page, size, position))
+    for image in element.iter(f"{{{VML}}}imagedata"):
+        if any(ancestor.tag == MC_FALLBACK for ancestor in image.iterancestors()):
+            continue
+        part = related.get(image.get(qn("r:id")) or "")
+        if part is None:
+            continue
+        shape = image.getparent()
+        found.append(Picture(part.blob, page, _vml_size(shape.get("style", "")), position))
+    return found
+
+
+def _vml_size(style: str) -> tuple[float, float] | None:
+    sizes = {
+        name.lower(): float(value) * VML_UNITS[(unit or "").lower()]
+        for name, value, unit in VML_SIZE.findall(style)
+    }
+    if "width" in sizes and "height" in sizes:
+        return sizes["width"], sizes["height"]
+    return None
 
 
 @dataclass(frozen=True)

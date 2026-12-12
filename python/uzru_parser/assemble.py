@@ -78,6 +78,20 @@ def quality_warnings(document: Document) -> list[dict[str, Any]]:
     ]
     if unsure:
         warnings.append({"code": "low_confidence_pages", "pages": unsure})
+    ocr = {page.number: page.extra["ocr"] for page in document.pages if "ocr" in page.extra}
+    partial = [number for number, report in ocr.items() if report["status"] == "partial"]
+    if partial:
+        warnings.append({"code": "ocr_partial_pages", "pages": partial})
+    empty = [
+        number
+        for number, report in ocr.items()
+        if report["status"] == "empty" and "pictures" not in report  # a photo says nothing
+    ]
+    if empty:
+        warnings.append({"code": "ocr_empty_pages", "pages": empty})
+    skipped = document.metadata.extra.get("ocr_pictures_skipped")
+    if skipped:
+        warnings.append({"code": "ocr_pictures_skipped", **skipped})
     pictures = sorted({b.page for b in document.blocks if b.extra.get("role") == "image"})
     if pictures:
         warnings.append({"code": "pictures_not_read", "pages": pictures})

@@ -21,6 +21,7 @@ import pymupdf
 
 from . import config, tagged
 from . import layout_model as layout_models
+from . import ocr as ocr_reading
 from .assemble import assemble_document
 from .columns import reading_regions
 from .confidence import page_confidence
@@ -31,6 +32,7 @@ from .layout import (
     mark_toc,
     strip_page_furniture,
 )
+from .markdown import ocr_blocks
 from .models import Block, Document, Page
 from .paragraphs import (
     BBox,
@@ -95,6 +97,7 @@ class _PageContent:
     page_box: BBox
     needs_ocr: bool
     pictures: list[BBox] = field(default_factory=list)  # images inside the running text
+    images: list[BBox] = field(default_factory=list)  # every image on the page
 
 
 @dataclass
@@ -109,6 +112,8 @@ class _TaggedRead:
     compounds: set[str]
     #: Per page, the lines of each tagged element and the untagged lines (for confidence).
     parts: dict[int, list[list[Line]]] = field(default_factory=dict)
+    #: Per page, the images on it (for OCR).
+    images: dict[int, list[BBox]] = field(default_factory=dict)
 
 
 def parse_pdf(
@@ -116,15 +121,18 @@ def parse_pdf(
     detect_tables: bool = True,
     layout_model: bool | str | Path = False,
     data: bytes | None = None,
+    ocr: ocr_reading.OcrSettings | None = None,
 ) -> Document:
     """Parse a PDF. ``layout_model`` (off by default) lets the optional layout model correct
     the pages the rules are unsure about: ``True`` uses ``UZRU_LAYOUT_MODEL`` or the shipped
     model file, a path names the ONNX file. With ``data`` the PDF is read from those bytes
-    and ``path`` only names it."""
+    and ``path`` only names it. With ``ocr`` the scanned pages and the large pictures are
+    read by the caller's OCR model (outside the PyMuPDF lock, so other documents go on)."""
     path = Path(path)
     stats = CleanStats()
     pages: list[Page] = []
     contents: list[_PageContent] = []
+    read: _TaggedRead | None = None
 
     with _PYMUPDF_LOCK, _open(path, data) as pdf:
         meta = pdf.metadata or {}
@@ -148,26 +156,36 @@ def parse_pdf(
                         raw.heading_level = None
                         raw.heading_source = None
                 read.check.reason = f"{failing} of {named} heading tags are not headings; ignored"
-        if read is not None and read.check.ok:
-            stats.add(read.stats)
-            document = _tagged_document(path, meta, outline, read, tags, stats)
-            if layout_models.model_path(layout_model) is not None:  # the tags are trusted
-                document.metadata.extra["layout_model"] = {"status": "not needed", "pages": []}
-            return document
-        if tags.slow:
-            tagged.detach(pdf)
-        for number, page in enumerate(pdf, start=1):
-            content = _read_page(page, number, detect_tables, stats)
-            pages.append(
-                Page(
-                    number=number,
-                    width=page.rect.width,
-                    height=page.rect.height,
-                    needs_ocr=content.needs_ocr,
+        if read is None or not read.check.ok:
+            if tags.slow:
+                tagged.detach(pdf)
+            for number, page in enumerate(pdf, start=1):
+                content = _read_page(page, number, detect_tables, stats)
+                pages.append(
+                    Page(
+                        number=number,
+                        width=page.rect.width,
+                        height=page.rect.height,
+                        needs_ocr=content.needs_ocr,
+                    )
                 )
-            )
-            contents.append(content)
+                contents.append(content)
 
+    if read is not None and read.check.ok:
+        stats.add(read.stats)
+        texts = _read_ocr(path, data, ocr, read.pages, read.images) if ocr else _OcrTexts()
+        read.blocks = [raw for raw in read.blocks if raw.page not in texts.replaced]
+        document = _tagged_document(path, meta, outline, read, tags, stats, texts)
+        if layout_models.model_path(layout_model) is not None:  # the tags are trusted
+            document.metadata.extra["layout_model"] = {"status": "not needed", "pages": []}
+        return document
+
+    texts = _OcrTexts()
+    if ocr is not None:
+        texts = _read_ocr(path, data, ocr, pages, {c.number: c.images for c in contents})
+        for content in contents:
+            if content.number in texts.replaced:  # its own text layer is a stamp or noise
+                content.lines, content.tables, content.pictures = [], [], []
     layout = layout_stats([content.lines for content in contents])
     compounds = compound_pairs(line.text for content in contents for line in content.lines)
     hyphenator = Hyphenator(sorted(compounds))
@@ -183,6 +201,8 @@ def parse_pdf(
             for number in hints:
                 pages[number - 1].extra["layout_model"] = True
             route = "rules+layout_model"
+    texts.report(pages)
+    raw_blocks = texts.place(raw_blocks)
     document_blocks = build_blocks(
         raw_blocks,
         outline=outline,
@@ -210,6 +230,157 @@ def parse_pdf(
             **model_extra,
         },
     )
+
+
+@dataclass
+class _OcrItem:
+    page: int
+    clip: BBox | None  # None: the whole page
+    top: float  # where on the page its text goes
+
+
+@dataclass
+class _OcrTexts:
+    """What OCR read, as raw blocks to place among the page's own, and per page how."""
+
+    placed: list[tuple[int, float, list[RawBlock]]] = field(default_factory=list)
+    replaced: set[int] = field(default_factory=set)  # pages whose text OCR gives instead
+    reports: dict[int, dict[str, Any]] = field(default_factory=dict)
+
+    def place(self, blocks: list[RawBlock]) -> list[RawBlock]:
+        """The OCR blocks inserted where they stand: a page's own text in its page's place,
+        a picture's text before the first block of its page below the picture's top."""
+        blocks = list(blocks)
+        for page, top, raws in sorted(self.placed, key=lambda item: (item[0], item[1])):
+            index = next(
+                (
+                    i
+                    for i, raw in enumerate(blocks)
+                    if raw.page > page
+                    or (
+                        raw.page == page
+                        and raw.source != "ocr"
+                        and raw.bbox is not None
+                        and raw.bbox[1] >= top
+                    )
+                ),
+                len(blocks),
+            )
+            blocks[index:index] = raws
+        return ocr_reading.join_tables(blocks)
+
+    def report(self, pages: list[Page]) -> None:
+        """``Page.extra["ocr"]``; a page OCR read no longer needs it, and its confidence (of a
+        text layer it has not got) is not given."""
+        for number, report in self.reports.items():
+            page = pages[number - 1]
+            if page.needs_ocr:
+                page.needs_ocr = False
+                page.extra = {"ocr": report}
+            else:
+                page.extra["ocr"] = report
+
+
+def _read_ocr(
+    path: Path,
+    data: bytes | None,
+    settings: ocr_reading.OcrSettings,
+    pages: list[Page],
+    images: dict[int, list[BBox]],
+) -> _OcrTexts:
+    """Read the scanned pages, and the large pictures of the other pages, with the caller's
+    OCR model; each page is rendered only when a worker is free to read it."""
+    items: dict[int, _OcrItem] = {}
+    for page in pages:
+        key = page.number * ocr_reading.KEY_SPAN
+        if page.needs_ocr:
+            items[key] = _OcrItem(page.number, None, float("-inf"))
+            continue
+        area = page.width * page.height
+        large = [
+            box
+            for box in images.get(page.number, [])
+            if ocr_reading.large_picture(box, area, settings.min_picture)
+        ]
+        for index, box in enumerate(sorted(large, key=lambda b: (b[1], b[0])), start=1):
+            items[key + index] = _OcrItem(page.number, box, box[1])
+    texts = _OcrTexts()
+    if not items:
+        return texts
+    renderer = _PdfRenderer(path, data, items)
+    try:
+        results = ocr_reading.read_all(
+            sorted(items),
+            renderer,
+            settings,
+            page_of=lambda key: items[key].page,
+            turn_of=renderer.turn,
+        )
+    finally:
+        renderer.close()
+    by_page: dict[int, list[ocr_reading.PageText]] = {}
+    for key in sorted(results):
+        item, result = items[key], results[key]
+        by_page.setdefault(item.page, []).append(result)
+        raws = ocr_blocks(result.text, item.page) if result.text.strip() else []
+        if raws:
+            texts.placed.append((item.page, item.top, raws))
+            if item.clip is None:
+                texts.replaced.add(item.page)
+    for number, page_texts in by_page.items():
+        whole = number * ocr_reading.KEY_SPAN in items  # the page itself, not its pictures
+        texts.reports[number] = ocr_reading.ocr_report(page_texts, whole)
+    return texts
+
+
+class _PdfRenderer:
+    """Renders OCR items of one PDF. PyMuPDF is used under its lock, one render at a time,
+    from its own handle, so the caller's OCR function runs without the lock."""
+
+    def __init__(self, path: Path, data: bytes | None, items: dict[int, _OcrItem]) -> None:
+        self.path, self.data, self.items = path, data, items
+        self.pdf: pymupdf.Document | None = None
+
+    def turn(self, key: int) -> int | None:
+        """How far the item must be turned to read it (see :func:`.ocr.turn_needed`). The
+        page's own rotation flag is already applied: pages render as they are shown."""
+        with _PYMUPDF_LOCK:
+            page, clip = self._page(key)
+            area = clip if clip is not None else page.rect
+            scale = ocr_reading.CHECK_LONG_SIDE / max(area.width, area.height, 1.0)
+            pixmap = page.get_pixmap(
+                matrix=pymupdf.Matrix(scale, scale),  # type: ignore[no-untyped-call]
+                clip=clip,
+                colorspace=pymupdf.csGRAY,
+                alpha=False,
+            )
+            grey, width, height = bytes(pixmap.samples), pixmap.width, pixmap.height
+        return ocr_reading.turn_needed(grey, width, height)
+
+    def _page(self, key: int) -> tuple[pymupdf.Page, pymupdf.Rect | None]:
+        item = self.items[key]
+        if self.pdf is None:
+            self.pdf = _open(self.path, self.data)
+        page = self.pdf.load_page(item.page - 1)  # type: ignore[no-untyped-call]
+        clip = pymupdf.Rect(item.clip) if item.clip is not None else None  # type: ignore[no-untyped-call]
+        return page, clip
+
+    def __call__(self, key: int, long_side: int | None, rotation: int) -> tuple[bytes, int, int]:
+        with _PYMUPDF_LOCK:
+            page, clip = self._page(key)
+            area = clip if clip is not None else page.rect
+            scale = ocr_reading.render_scale(
+                area.width, area.height, long_side, ocr_reading.RENDER_DPI
+            )
+            matrix = pymupdf.Matrix(scale, scale).prerotate(rotation)  # type: ignore[no-untyped-call]
+            pixmap = page.get_pixmap(matrix=matrix, clip=clip, alpha=False)
+            return pixmap.tobytes("png"), pixmap.width, pixmap.height  # type: ignore[no-untyped-call]
+
+    def close(self) -> None:
+        with _PYMUPDF_LOCK:
+            if self.pdf is not None:
+                self.pdf.close()  # type: ignore[no-untyped-call]
+                self.pdf = None
 
 
 class _RulesPass:
@@ -401,6 +572,7 @@ def _read_tagged(pdf: pymupdf.Document) -> _TaggedRead:
     stats = CleanStats()
     pages: list[Page] = []
     reads: list[tuple[_PageContent, list[tagged.TaggedLine]]] = []
+    images: dict[int, list[BBox]] = {}
     for number, page in enumerate(tagged.pages(pdf), start=1):
         content, lines = _read_tagged_page(page, number, stats)
         pages.append(
@@ -412,6 +584,7 @@ def _read_tagged(pdf: pymupdf.Document) -> _TaggedRead:
             )
         )
         reads.append((content, lines))
+        images[number] = content.images
     layout = layout_stats([content.lines for content, _ in reads])
     grouped = [
         tagged.page_units(lines, content.page_box[3] - content.page_box[1])
@@ -420,7 +593,7 @@ def _read_tagged(pdf: pymupdf.Document) -> _TaggedRead:
     total = sum(content_line.chars for content, _ in reads for content_line in content.lines)
     check = tagged.check([units for units, _ in grouped], total, layout.line_gap)
     if not check.ok:
-        return _TaggedRead(check, stats, pages, [], layout, set())
+        return _TaggedRead(check, stats, pages, [], layout, set(), images=images)
 
     compounds = compound_pairs(line.text for content, _ in reads for line in content.lines)
     hyphenator = Hyphenator(sorted(compounds))
@@ -444,7 +617,7 @@ def _read_tagged(pdf: pymupdf.Document) -> _TaggedRead:
     for raw in raw_blocks:
         if raw.rows is None:
             raw.text = hyphenator.repair(raw.text)
-    return _TaggedRead(check, stats, pages, raw_blocks, layout, compounds, parts)
+    return _TaggedRead(check, stats, pages, raw_blocks, layout, compounds, parts, images)
 
 
 def _tagged_document(
@@ -454,6 +627,7 @@ def _tagged_document(
     read: _TaggedRead,
     tags: tagged.TagSummary,
     stats: CleanStats,
+    texts: _OcrTexts,
 ) -> Document:
     """Blocks of a tagged PDF: the tags already say what each block is; page furniture,
     footnotes in untagged text, contents and formula fragments are found as on the rules
@@ -473,6 +647,8 @@ def _tagged_document(
         if raw.rows:
             tables.setdefault(raw.page, []).append(raw.rows)
     _rate_pages(read.pages, read.parts, tables, raw_blocks, profile)
+    texts.report(read.pages)
+    raw_blocks = texts.place(raw_blocks)
     document_blocks = build_blocks(
         raw_blocks,
         outline=outline,
@@ -552,6 +728,7 @@ def _read_tagged_page(
         boxes=[tuple(d["rect"]) for d in drawings if d.get("fill") is not None],
         page_box=tuple(page.rect),
         needs_ocr=_is_scanned(images, tuple(page.rect), chars),
+        images=images,
     )
     return content, lines
 
@@ -654,6 +831,7 @@ def _read_page(
         page_box=tuple(page.rect),
         needs_ocr=_is_scanned(images, tuple(page.rect), chars),
         pictures=_inline_pictures(images, lines, tables, tuple(page.rect)),
+        images=images,
     )
 
 

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.4.0 (2026-12-12)
+
+Optional OCR with your own model: scanned pages, pictures and image files give text.
+
+- `Parser(ocr=...)` takes a function that reads one image (`OcrImage`: PNG bytes, page,
+  size, attempt) and returns its text or an `OcrResult(text, truncated)`;
+  `openai_ocr(base_url, api_key, model, prompt="Text Recognition:")` makes one for any
+  OpenAI-compatible Chat Completions server (vLLM, SGLang, Ollama, ...), standard library
+  only. `ocr_workers` reads pages from several threads, `on_ocr_progress(done, total)`
+  reports progress on the calling thread, `ocr_min_picture` sets the picture size read.
+  Without `ocr` every document parses exactly as in 0.3.6.
+- PDF: scanned pages are read on both routes (tagged and rules), and pictures covering a
+  quarter of a text page or more; a scanned page's own text layer (a stamp, noise) gives way
+  to the OCR text. PyMuPDF's lock is not held while the model works. Pages render at 200 dpi
+  (long side 1600 to 2600 pixels); the page's rotation is respected and a page lying
+  sideways is turned upright (both ways read when the direction cannot be told).
+- DOCX: large pictures, inline or floating, are read where they stand; XLSX: pictures on a
+  sheet, under its heading. Small pictures (logos, stamps) are left alone; EMF/WMF are
+  skipped with the warning `ocr_pictures_skipped`.
+- Image files: `.png`, `.jpg`, `.jpeg`, `.tif`/`.tiff` (every page), `.bmp`, `.webp`. Without
+  `ocr` they give empty pages marked `needs_ocr`. PNG works without PyMuPDF; the other types
+  need the `pdf` extra (the same message as for PDF says so).
+- The answer is cleaned (think tags, Markdown fences, stress marks, apostrophes, Latin
+  look-alikes inside Cyrillic words, "Стаъя" → "Статья", empty table rows running on) and
+  read as Markdown, its `#` lines as heading candidates. OCR text counts for the title, the
+  language and the document id; a sentence broken by a page break is one paragraph, and a
+  table going on over the next page (empty or repeated header, same columns) is one table.
+- A model stuck repeating itself (or cut off by its length limit) is asked once more at
+  1600 pixels; stuck twice, the better answer is kept up to the repetition and the page is
+  `partial`.
+- Reporting: `page.extra["ocr"]` (`status`, `attempts`, `rotated`), `needs_ocr` False on
+  pages read, blocks with `extra["source"] = "ocr"`, warnings `ocr_partial_pages` and
+  `ocr_empty_pages`; `no_text_layer` lists only pages not read.
+- An exception raised by the OCR function leaves `parse()` unchanged (never a
+  `DocumentError`), and no further page is started.
+- `tools/ocr_check.py`: check your model on your own scans (pages read, partial, unknown
+  words per language).
+
 ## 0.3.6 (2026-12-12)
 
 - Plain text: a line of a table aligned with spaces is cut at the table's column
