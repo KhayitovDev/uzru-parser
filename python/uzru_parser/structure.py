@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from . import config
+from .cells import table_lines
 from .models import Block, BlockType, LanguageInfo
 from .profile import SIZE_STEP, StyleProfile, style_of
 from .text import (
@@ -31,7 +32,6 @@ from .text import (
     numbering_info,
 )
 
-CELL_SEPARATOR = " | "
 SENTENCE_END = ".?!:…;"
 #: Initials and a surname in capitals closing a line: "A. ARIPOV", "Sh. MIRZIYOYEV",
 #: "И.И. ИВАНОВ".
@@ -341,6 +341,7 @@ def _clean_table(
     keep: bool = False,
     header_given: bool = False,
     exact: bool = False,
+    blanked: list[tuple[int, int, int]] | None = None,
 ) -> tuple[list[list[str]], list[int], list[int]]:
     """:func:`_clean_rows`, plus the index in ``rows`` of every kept row and column. With
     ``keep`` the cells' text is kept as written (only its spaces are tidied); with
@@ -353,7 +354,13 @@ def _clean_table(
         merged, row_ids = cleaned, list(range(len(cleaned)))
     else:
         merged, row_ids = _merge_header_rows_ids(cleaned)
-    cleaned = merged if exact else _blank_repeated_header_cells(merged)
+    if exact:
+        cleaned = merged
+    else:
+        found: list[tuple[int, int, int]] = []
+        cleaned = _blank_repeated_header_cells(merged, found)
+        if blanked is not None:  # the merged cells, in ``rows``' numbering
+            blanked.extend((row_ids[row], column, width) for row, column, width in found)
     kept = [i for i, row in enumerate(cleaned) if any(row)]
     cleaned = [cleaned[i] for i in kept]
     row_ids = [row_ids[i] for i in kept]
@@ -411,12 +418,23 @@ def _merge_header_rows_ids(rows: list[list[str]]) -> tuple[list[list[str]], list
     return rows, ids
 
 
-def _blank_repeated_header_cells(rows: list[list[str]]) -> list[list[str]]:
-    """A merged header cell is extracted once per spanned column; keep the first copy."""
-    for row in rows[: config.HEADER_ROWS]:
+def _blank_repeated_header_cells(
+    rows: list[list[str]], found: list[tuple[int, int, int]] | None = None
+) -> list[list[str]]:
+    """A merged header cell is extracted once per spanned column; keep the first copy. Each
+    merged cell found goes into ``found`` as (row, first column, columns)."""
+    for r, row in enumerate(rows[: config.HEADER_ROWS]):
+        width = 1
         for c in range(len(row) - 1, 0, -1):
             if row[c] and row[c] == row[c - 1] and any(ch.isalpha() for ch in row[c]):
                 row[c] = ""
+                width += 1
+            elif width > 1:
+                if found is not None:
+                    found.append((r, c, width))
+                width = 1
+        if width > 1 and found is not None:
+            found.append((r, 0, width))
     return rows
 
 
@@ -603,7 +621,7 @@ def _append_rows(
     ]
     if spans:
         table.extra.setdefault("spans", []).extend(spans)
-    table.text = _rows_text(rows)
+    table.text = _rows_text(rows, table.extra.get("spans"), table.extra.get("header_rows"))
     table.raw_text = "\n".join(part for part in (table.raw_text, block.raw_text) if part)
     table.extra["page_end"] = block.extra.get("page_end", block.page)
     table.language = detect_language(table.text)
@@ -616,8 +634,17 @@ def _placed(row: list[str], columns: list[int], width: int) -> list[str]:
     return cells
 
 
-def _rows_text(rows: list[list[str]]) -> str:
-    return "\n".join(CELL_SEPARATOR.join(cell for cell in row if cell) for row in rows)
+def _rows_text(
+    rows: list[list[str]],
+    spans: list[dict[str, int]] | None = None,
+    header_rows: int | None = None,
+) -> str:
+    """The table's text, written as its chunks write it (:mod:`.cells`): every cell in its
+    column, header rows as one line of full labels."""
+    from .chunking import header_row_count
+
+    count = header_rows if header_rows is not None else header_row_count(rows, spans or [])
+    return "\n".join(table_lines(rows, spans, count))
 
 
 def _table_block(
@@ -628,16 +655,22 @@ def _table_block(
     keep: bool = False,
 ) -> Block:
     given = raw.header_rows is not None
+    blanked: list[tuple[int, int, int]] = []
     rows, row_ids, column_ids = _clean_table(
-        rows, repair, stats, keep, header_given=given, exact=raw.cells_exact
+        rows, repair, stats, keep, header_given=given, exact=raw.cells_exact, blanked=blanked
     )
-    block = _block(BlockType.TABLE, _rows_text(rows), raw)
-    block.extra["rows"] = rows
+    merges = [*(raw.spans or []), *((row, column, 1, width) for row, column, width in blanked)]
+    spans = _kept_spans(merges, row_ids, column_ids) if merges else []
+    header_rows = None
     if raw.header_rows is not None:
-        block.extra["header_rows"] = sum(1 for row in row_ids if row < raw.header_rows)
+        header_rows = sum(1 for row in row_ids if row < raw.header_rows)
+    block = _block(BlockType.TABLE, _rows_text(rows, spans, header_rows), raw)
+    block.extra["rows"] = rows
+    if header_rows is not None:
+        block.extra["header_rows"] = header_rows
     block.extra["_columns"] = column_ids
-    if raw.spans:
-        block.extra["spans"] = _kept_spans(raw.spans, row_ids, column_ids)
+    if spans:
+        block.extra["spans"] = spans
     return block
 
 

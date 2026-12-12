@@ -7,6 +7,15 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from .cells import (
+    Cover,
+    coverage,
+    header_lines,
+    header_parts,
+    join_cells,
+    row_line,
+    table_lines,
+)
 from .config import LEAD_IN_TOKENS, MIN_CHUNK_TOKENS, TABLE_CAPTION_WORDS
 from .models import Block, BlockType, Document, LanguageInfo
 from .text import (
@@ -61,6 +70,7 @@ class _Unit:
     #: The header line repeated when the table goes on in a new chunk, when it is not the
     #: header rows themselves: the short labels of a long header, "" for none.
     header_text: str | None = None
+    context_lines: list[str] = field(default_factory=list)  # ``context`` as written
     #: A row too long for one chunk is cut between cells: each part carries the row's key
     #: cells ("T/r: 2 | Loyiha ID: UIB-002"), repeated in a chunk the row goes on in.
     row_key: str | None = None
@@ -127,12 +137,23 @@ class Chunker:
         rows form the first unit and every row its own (an item row together with the rows
         that go on with it), so no chunk ends inside a row, and a chunk that goes on with the
         table can repeat the header and the section rows above its first row."""
-        rows = [row for row in block.extra["rows"] if any(cell.strip() for cell in row)]
+        spans = block.extra.get("spans", [])
+        kept = [
+            (row, cover)
+            for row, cover in zip(
+                block.extra["rows"], coverage(block.extra["rows"], spans), strict=True
+            )
+            if any(cell.strip() for cell in row)
+        ]
+        rows = [row for row, _ in kept]
+        covers = [cover for _, cover in kept]
         given = block.extra.get("header_rows")  # stated by the format (a Markdown table)
-        count = given if given is not None else header_row_count(rows, block.extra.get("spans", []))
+        count = given if given is not None else header_row_count(rows, spans)
         header = rows[:count]
         page_end = block.extra.get("page_end", block.page)
-        text = "\n".join(row_text(row) for row in rows)
+        # The same text as the block's (every cell in its column, one header line).
+        text = "\n".join(table_lines(block.extra["rows"], spans, count))
+        line_of = {id(row): row_line(row, cover) for row, cover in kept}
         tokens = self._count(text)
         if tokens <= self.max_tokens:
             return [
@@ -148,15 +169,15 @@ class Chunker:
                 )
             ]
         units: list[_Unit] = []
-        labels = _column_labels(header)
-        head = "\n".join(row_text(row) for row in header)
+        labels = _column_labels(header, covers[:count])
+        head = "\n".join(header_lines(header, covers[:count]))
         budget = max(self.max_tokens * HEADER_SHARE, LONG_HEADER_TOKENS)
-        header_text: str | None = None
+        header_text = head
         inline = False  # cells written "Label: value", no header line repeated
         if header and self._count(head) > budget:
             # A long header (labels explained in brackets) is indexed once, as a chunk of its
             # own; the rows repeat its short labels, or name them in each cell.
-            short = " | ".join(label for label in labels if label)
+            short = join_cells(list(labels))
             inline = self._count(short) > budget
             header_text = "" if inline else short
             # Pieces leave room for the headings that open their chunk.
@@ -191,20 +212,22 @@ class Chunker:
                     is_header=True,
                 )
             )
-        repeated = head if header_text is None else header_text
-        room = self.max_tokens - (self._count(repeated) if repeated else 0)
+        room = self.max_tokens - (self._count(header_text) if header_text else 0)
         sections: list[tuple[int, list[str]]] = []  # section rows above, outermost first
         for group in _row_groups(rows[len(header) :]):
             level = _section_level(group[0]) if len(group) == 1 else None
             while level is not None and sections and sections[-1][0] >= level:
                 sections.pop()
             context = [row for _, row in sections]
+            context_lines = [line_of[id(row)] for row in context]
             if level is not None:
                 sections.append((level, group[0]))
-            render = (lambda row: _labelled(row, labels, " | ")) if inline else row_text
-            lines = [render(row) for row in group]
+            if inline:
+                lines = [_labelled(row, labels, " | ") for row in group]
+            else:
+                lines = [line_of[id(row)] for row in group]
             whole = "\n".join(lines)
-            room_here = room - sum(self._count(row_text(row)) for row in context)
+            room_here = room - sum(self._count(line) for line in context_lines)
             parts: list[tuple[str, list[list[str]], str | None, bool, str]] = []
             if self._count(whole) <= room_here or level is not None:
                 parts.append((whole, group, None, False, "\n"))
@@ -227,6 +250,7 @@ class Chunker:
                         rows=part_rows,
                         header=header,
                         context=context,
+                        context_lines=context_lines,
                         header_text=header_text,
                         row_key=key,
                         row_start=first,
@@ -376,8 +400,9 @@ LEADING_NUMBER = re.compile(r"\s*(\d+(?:\.\d+)*)")
 
 
 def row_text(row: list[str]) -> str:
-    """A table row as one line: its non-empty cells joined by " | "."""
-    return " | ".join(" ".join(cell.split()) for cell in row if cell.strip())
+    """A table row as one line, each cell in its column: an empty one is written "—", empty
+    ones at the end are left out (see :mod:`.cells`)."""
+    return row_line(row)
 
 
 def header_row_count(rows: list[list[str]], spans: list[dict[str, int]]) -> int:
@@ -413,18 +438,12 @@ def header_row_count(rows: list[list[str]], spans: list[dict[str, int]]) -> int:
     return start + 1
 
 
-def _column_labels(header: list[list[str]]) -> list[str]:
-    """Each column's label, short: its header cells joined, without a closing explanation in
-    brackets, cut to about SHORT_LABEL_CHARS characters."""
-    width = max((len(row) for row in header), default=0)
+def _column_labels(header: list[list[str]], covers: list[Cover] | None = None) -> list[str]:
+    """Each column's label, short: the header texts above it joined (a label merged over
+    several columns heads each of them), without a closing explanation in brackets, cut to
+    about SHORT_LABEL_CHARS characters."""
     labels: list[str] = []
-    for column in range(width):
-        parts: list[str] = []
-        for row in header:
-            cell = " ".join(row[column].split()) if column < len(row) else ""
-            if cell and cell not in parts:
-                parts.append(cell)
-        label = " ".join(parts)
+    for label in header_parts(header, covers)[1]:
         while LABEL_EXPLANATION.search(label) and LABEL_EXPLANATION.sub("", label):
             label = LABEL_EXPLANATION.sub("", label)
         if len(label) > SHORT_LABEL_CHARS:
@@ -603,7 +622,7 @@ class _Run:
     def _row_context(self, unit: _Unit) -> _Unit:
         path = self._path()
         lines = [path[-1]] if path else []
-        lines += [row_text(row) for row in unit.context]
+        lines += unit.context_lines
         lines.append(unit.row_key or "")
         context = self._repeated_header(unit)
         context.text = "\n".join(line for line in lines if line)
@@ -613,9 +632,9 @@ class _Run:
     def _repeated_header(self, unit: _Unit) -> _Unit:
         if unit.header_text is not None:
             lines = [unit.header_text] if unit.header_text else []
-            text = "\n".join([*lines, *(row_text(row) for row in unit.context)])
         else:
-            text = "\n".join(row_text(row) for row in [*unit.header, *unit.context])
+            lines = [row_text(row) for row in unit.header]
+        text = "\n".join([*lines, *unit.context_lines])
         unit.joiner = "\n"
         return _Unit(
             text,
@@ -630,6 +649,7 @@ class _Run:
             header=unit.header,
             is_header=True,
             context=unit.context,
+            context_lines=unit.context_lines,
         )
 
     def _lead_in(self) -> list[_Unit]:

@@ -4,7 +4,7 @@ Headings (ATX "#" and setext "===" / "---"), paragraphs (hard-wrapped lines join
 (nesting and labels kept), GFM pipe tables (the first row is the header), fenced and
 indented code (kept verbatim), block quotes (without "> "), YAML front matter (its title is
 the document's title; not body text) and horizontal rules (a boundary, no text). Inline
-markup is removed and its words kept: **bold**, _italic_, `code`, [text](url) -> "text",
+markup is removed and its words kept: **bold**, _italic_, `code`, [text](url) -> "text (url)",
 ![alt](src) -> "alt", raw HTML tags.
 """
 
@@ -33,7 +33,8 @@ INDENT_STEP = 2
 # Inline markup, removed in this order (code spans first: their content is not markup).
 CODE_SPAN = re.compile(r"(`+)(.+?)\1", re.DOTALL)
 IMAGE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
-LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+#: [text](address "title"): the text and the address are kept, the title is not.
+LINK = re.compile(r"""\[([^\]]*)\]\(\s*<?([^)\s>]*)>?(?:\s+["'(][^)]*)?\s*\)""")
 REFERENCE_LINK = re.compile(r"\[([^\]]+)\]\[[^\]]*\]")
 AUTOLINK = re.compile(r"<((?:https?|ftp|mailto):[^>\s]+)>")
 HTML_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?/?>|<!--.*?-->", re.DOTALL)
@@ -71,7 +72,7 @@ def inline_text(text: str) -> str:
 
     text = CODE_SPAN.sub(keep, text)
     text = IMAGE.sub(r"\1", text)
-    text = LINK.sub(r"\1", text)
+    text = LINK.sub(_link, text)
     text = REFERENCE_LINK.sub(r"\1", text)
     text = AUTOLINK.sub(r"\1", text)
     text = HTML_BREAK.sub(" ", text)
@@ -84,6 +85,15 @@ def inline_text(text: str) -> str:
     text = html.unescape(text)
     text = PLACEHOLDER_BACK.sub(lambda m: spans[int(m.group(1))], text)
     return " ".join(text.split())
+
+
+def _link(match: re.Match[str]) -> str:
+    """A link's text with its address: "guide (https://x.uz)", the address once when the text
+    is the address itself."""
+    text, address = match.group(1).strip(), match.group(2).strip()
+    if not address or text == address:
+        return text or address
+    return f"{text} ({address})" if text else address
 
 
 def _front_matter(lines: list[str]) -> tuple[str | None, int]:

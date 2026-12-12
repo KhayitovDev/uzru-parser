@@ -68,7 +68,7 @@ def test_markdown_gives_headings_lists_tables_and_code(tmp_path: Path) -> None:
     texts = [b.text for b in result.blocks]
     assert (
         "Ushbu nizom banklar tomonidan valyuta operatsiyalarini amalga oshirish tartibini "
-        "belgilaydi: qaror, kod, sxema." in texts
+        "belgilaydi: qaror (https://lex.uz/1), kod, sxema." in texts
     )
     assert "Iqtibos davomi" in texts
     assert "Oxirgi paragraf." in texts
