@@ -103,7 +103,9 @@ def text_blocks(text: str) -> list[RawBlock]:
                 continue
             end, rows = _aligned_table(lines, start)
             if rows:
-                blocks.append(RawBlock(text="", page=1, rows=rows, cells_exact=True))
+                blocks.append(
+                    RawBlock(text="", page=1, rows=rows, cells_exact=True, whole_rows=True)
+                )
                 start = end
                 continue
             end = _spaced_end(lines, start)
@@ -135,30 +137,43 @@ def _parts(line: str) -> list[tuple[int, str]]:
 
 def _aligned_table(lines: list[str], start: int) -> tuple[int, list[list[str]]]:
     """The table aligned with spaces that starts at ``lines[start]``: MIN_ALIGNED_ROWS or more
-    lines whose parts all start at the same columns (within ALIGN_TOLERANCE), each part in the
-    column it starts at, so a missing value leaves its cell empty. ``(start, [])`` if none."""
+    lines whose parts all start at the same columns (within ALIGN_TOLERANCE). Each line is cut
+    at those columns (see :func:`_cut`), so a cell ending one space before the next column is
+    a cell of its own, and a column blank in a line leaves its cell empty.
+    ``(start, [])`` if none."""
     end = start
     while end < len(lines) and "\t" not in lines[end] and len(_parts(lines[end])) >= 2:
         end += 1
     while end - start >= MIN_ALIGNED_ROWS:
         block = [_parts(line) for line in lines[start:end]]
         columns = [column for column, _ in max(block, key=len)]
-        rows: list[list[str]] = []
-        for parts in block:
-            cells = [""] * len(columns)
-            for column, text in parts:
-                near = [i for i, c in enumerate(columns) if abs(c - column) <= ALIGN_TOLERANCE]
-                if not near or cells[near[0]]:
-                    break
-                cells[near[0]] = text
-            else:
-                rows.append(cells)
-                continue
-            break
-        if len(rows) == len(block):
-            return end, rows
+        aligned = all(
+            any(abs(c - column) <= ALIGN_TOLERANCE for c in columns)
+            for parts in block
+            for column, _ in parts
+        )
+        if aligned:
+            return end, [_cut(line, columns) for line in lines[start:end]]
         end -= 1  # the last line may be text after the table
     return start, []
+
+
+def _cut(line: str, columns: list[int]) -> list[str]:
+    """A line cut into cells at the table's column positions. A cell may end a single space
+    before the next column; a word running across a column position is not cut, and the
+    next cell starts after it."""
+    edges = [0]
+    for column in columns[1:]:
+        edge = max(min(column, len(line)), edges[-1])
+        if 0 < edge < len(line) and line[edge - 1] != " " and line[edge] != " ":
+            if edge - 2 >= 0 and line[edge - 2] == " ":
+                edge -= 1  # the cell starts a character early
+            else:
+                while edge < len(line) and line[edge] != " ":
+                    edge += 1  # a word across the column stays whole
+        edges.append(edge)
+    edges.append(len(line))
+    return [line[a:b].strip() for a, b in zip(edges, edges[1:], strict=False)]
 
 
 def _spaced_end(lines: list[str], start: int) -> int:
@@ -251,4 +266,4 @@ def _table(lines: list[str]) -> RawBlock:
     rows = [_cells(line) or [] for line in lines if not DELIMITER_ROW.match(line)]
     width = max(len(row) for row in rows)
     rows = [row + [""] * (width - len(row)) for row in rows]
-    return RawBlock(text="", page=1, rows=rows, cells_exact=True)
+    return RawBlock(text="", page=1, rows=rows, cells_exact=True, whole_rows=True)

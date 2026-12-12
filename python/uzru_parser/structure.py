@@ -108,6 +108,9 @@ class RawBlock:
     #: Every table cell holds its own text, a merged cell once (XLSX, Markdown): equal
     #: neighbouring cells are real values, not one merged cell read again per column.
     cells_exact: bool = False
+    #: Every table row is one row as written (a line of a text file): never joined with the
+    #: row below as a header written over two lines.
+    whole_rows: bool = False
     layout_title: bool = False  # the optional layout model sees a title here
 
 
@@ -657,7 +660,13 @@ def _table_block(
     given = raw.header_rows is not None
     blanked: list[tuple[int, int, int]] = []
     rows, row_ids, column_ids = _clean_table(
-        rows, repair, stats, keep, header_given=given, exact=raw.cells_exact, blanked=blanked
+        rows,
+        repair,
+        stats,
+        keep,
+        header_given=given or raw.whole_rows,
+        exact=raw.cells_exact,
+        blanked=blanked,
     )
     merges = [*(raw.spans or []), *((row, column, 1, width) for row, column, width in blanked)]
     spans = _kept_spans(merges, row_ids, column_ids) if merges else []

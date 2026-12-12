@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.6 (2026-12-12)
+
+- Plain text: a line of a table aligned with spaces is cut at the table's column
+  positions, so a cell ending a single space before the next column is a cell of its own
+  ("15 йилдан ортиқ | 27% | икки йилда", not "15 йилдан ортиқ 27% | — | икки йилда"); "—"
+  only for a column range that is blank. A word running across a column position is not
+  cut.
+- Plain text: every line of a text table (aligned, tab- or "|"-separated) is one row; it is
+  no longer joined with the row above as a header written over two lines.
+
 ## 0.3.5 (2026-12-12)
 
 - Tables: every cell keeps its column in the text. An empty cell in a data row is written
